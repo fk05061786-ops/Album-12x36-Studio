@@ -1,0 +1,93 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+SCHEMA_VERSION = 1
+SHEET_SIZE = "12x36"
+PIXEL_SIZE = "10800x3600"
+DPI = "300 dpi"
+
+DEFAULT_PROJECT_NAME = "Untitled Album"
+
+
+def create_new_project(name: str = DEFAULT_PROJECT_NAME, spread_count: int = 1) -> dict[str, Any]:
+    """Return a fresh versioned project dict with empty 12x36 spreads."""
+    if spread_count < 1:
+        spread_count = 1
+    return {
+        "version": SCHEMA_VERSION,
+        "name": name or DEFAULT_PROJECT_NAME,
+        "sheet_size": {
+            "label": SHEET_SIZE,
+            "pixels": PIXEL_SIZE,
+            "dpi": DPI,
+            "width_px": 10800,
+            "height_px": 3600,
+        },
+        "spreads": [
+            {"template_path": "", "placements": []} for _ in range(spread_count)
+        ],
+    }
+
+
+def save_project(project_data: dict[str, Any], output_path: str | Path) -> Path:
+    """Save project data to a local JSON file, creating parent dirs if needed."""
+    path = Path(output_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as fh:
+        json.dump(project_data, fh, ensure_ascii=False, indent=2)
+    return path
+
+
+def load_project(input_path: str | Path) -> dict[str, Any]:
+    """Load a saved project JSON file."""
+    path = Path(input_path)
+    with path.open("r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    if not isinstance(data, dict):
+        raise ValueError("Project file must contain a JSON object")
+    return data
+
+
+def _collect_paths(project_data: dict[str, Any]) -> list[str]:
+    paths: list[str] = []
+    for spread in project_data.get("spreads", []) or []:
+        if not isinstance(spread, dict):
+            continue
+        template = spread.get("template_path")
+        if isinstance(template, str) and template:
+            paths.append(template)
+        for placement in spread.get("placements", []) or []:
+            if not isinstance(placement, dict):
+                continue
+            photo_path = placement.get("photo_path")
+            if isinstance(photo_path, str) and photo_path:
+                paths.append(photo_path)
+    return paths
+
+
+def validate_missing_paths(project_data: dict[str, Any]) -> list[str]:
+    """Return project template/photo paths that no longer exist on disk."""
+    missing: list[str] = []
+    seen: set[str] = set()
+    for raw in _collect_paths(project_data):
+        path = Path(raw)
+        if path.is_file() or raw in seen:
+            continue
+        seen.add(raw)
+        missing.append(raw)
+    return missing
+
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "SHEET_SIZE",
+    "PIXEL_SIZE",
+    "DPI",
+    "create_new_project",
+    "save_project",
+    "load_project",
+    "validate_missing_paths",
+]

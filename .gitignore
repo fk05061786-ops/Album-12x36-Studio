@@ -1,0 +1,14 @@
+cache/
+sample_data/client_photos/*
+sample_data/exports/*
+__pycache__/
+*.pyc
+build/
+dist/
+*.spec
+
+# Local OpenCode / hub / env files (do not commit)
+.env.hub
+.omo/
+opencode.json
+HUB_CONTEXT.md

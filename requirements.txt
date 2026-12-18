@@ -1,0 +1,4 @@
+PySide6>=6.7.0
+Pillow>=10.0.0
+psd-tools>=1.9.30
+pyinstaller>=6.0.0

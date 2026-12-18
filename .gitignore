@@ -12,3 +12,7 @@ dist/
 .omo/
 opencode.json
 HUB_CONTEXT.md
+.env.hub
+.omo/
+opencode.json
+HUB_CONTEXT.md

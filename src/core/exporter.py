@@ -82,10 +82,14 @@ def render_12x36_sheet(
     canvas = Image.new("RGB", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), (255, 255, 255))
 
     for item in photo_placements:
-        with Image.open(item["path"]) as img:
+        photo_path = item.get("photo_path") or item.get("path")
+        box = item.get("box")
+        if not photo_path or not box or len(box) != 4:
+            continue
+        with Image.open(photo_path) as img:
             fitted = _fit_placement(
                 img,
-                item["box"],
+                box,
                 item.get("zoom", 1.0),
                 item.get("pan_x", 0.0),
                 item.get("pan_y", 0.0),

@@ -282,7 +282,7 @@ class MainWindow(QMainWindow):
 
     def _on_photo_selected(self, item: QListWidgetItem) -> None:
         index = self.photo_list.row(item)
-        if not 0 <= index < len(self.photos):
+        if 0 <= index < len(self.photos):
             self.statusBar().showMessage(self.photos[index]["path"])
 
     def _on_photo_dropped(self, slot_index: int, image_path: str) -> None:

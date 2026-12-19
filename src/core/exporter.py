@@ -66,7 +66,7 @@ def _apply_template(canvas, template_path: str | Path, Image) -> None:
         return
 
     suffix = tpl_path.suffix.lower()
-    if suffix == ".png":
+    if suffix in {".png", ".jpg", ".jpeg"}:
         with Image.open(tpl_path) as tpl:
             overlay = tpl.convert("RGBA").resize(
                 (canvas.width, canvas.height), Image.Resampling.LANCZOS

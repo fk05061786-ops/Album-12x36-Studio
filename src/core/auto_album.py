@@ -12,6 +12,11 @@ Placement = dict[str, Any]
 ORIENTATION_TOLERANCE = 1.05
 # Penalty used when a photo or slot has no usable dimensions.
 UNKNOWN_RATIO_PENALTY = 0.35
+# Penalty for reusing a template inside one build (variety preference). Large enough
+# to prefer an unused template unless the repeated one fits clearly better.
+TEMPLATE_REUSE_PENALTY = 3.0
+# Default photo window used to choose a template for the next sheet.
+DEFAULT_TARGET_SLOTS = 8
 
 logger = logging.getLogger(__name__)
 
@@ -76,17 +81,16 @@ def _match_key(
     )
 
 
-def _pick_unused(
+def _pick_from_candidates(
     slot_box: list[int] | tuple[int, ...],
+    candidates: list[int],
     photos: list[dict[str, Any]],
-    used: set[int],
     use_counts: dict[int, int],
 ) -> int | None:
-    """Best unused photo for a slot (orientation first, then aspect similarity)."""
-    candidates = [index for index in range(len(photos)) if index not in used]
+    """Best photo among the next-window candidates (orientation first, then aspect)."""
     if not candidates:
         return None
-    return min(candidates, key=lambda index: _match_key(slot_box, photos[index], index, used, use_counts))
+    return min(candidates, key=lambda index: _match_key(slot_box, photos[index], index, set(), use_counts))
 
 
 def _pick_reuse(
@@ -120,6 +124,7 @@ def _normalize_templates(templates: list[Any]) -> list[dict[str, Any]]:
 
 
 def _normalize_photos(photos: list[Any]) -> list[dict[str, Any]]:
+    """Normalize photos without reordering them (folder/filename order is kept)."""
     normalized: list[dict[str, Any]] = []
     for idx, item in enumerate(photos or []):
         if not isinstance(item, dict):
@@ -173,6 +178,87 @@ def _normalize_boxes(boxes: Any) -> list[list[int]]:
     return normalized
 
 
+def profile_template(boxes: list[Any]) -> dict[str, Any]:
+    """Summarize a template: slot count, orientation mix and exact slot aspect ratios."""
+    aspects: list[float] = []
+    counts = {"portrait": 0, "landscape": 0, "square": 0}
+    for box in boxes or []:
+        if len(box) != 4:
+            continue
+        width, height = int(box[2]), int(box[3])
+        if width <= 0 or height <= 0:
+            continue
+        orientation = _classify_orientation(width, height)
+        counts[orientation] += 1
+        aspects.append(width / height)
+    return {
+        "slot_count": len(aspects),
+        "portrait": counts["portrait"],
+        "landscape": counts["landscape"],
+        "square": counts["square"],
+        "aspects": aspects,
+    }
+
+
+def _aspect_fit(slot_aspects: list[float], window_photos: list[dict[str, Any]]) -> float:
+    """Mean aspect-ratio mismatch when pairing slot ratios with the window's photos."""
+    if not slot_aspects or not window_photos:
+        return 0.0
+    remaining = list(range(len(window_photos)))
+    total = 0.0
+    paired = 0
+    for slot_aspect in slot_aspects:
+        if not remaining:
+            break
+        best = min(remaining, key=lambda i: _ratio_penalty(slot_aspect, window_photos[i].get("aspect")))
+        total += _ratio_penalty(slot_aspect, window_photos[best].get("aspect"))
+        remaining.remove(best)
+        paired += 1
+    return total / paired if paired else 0.0
+
+
+def _select_template(
+    templates: list[dict[str, Any]],
+    profiles: dict[str, dict[str, Any]],
+    window_photos: list[dict[str, Any]],
+    use_counts: dict[str, int],
+) -> int:
+    """Pick the template that best fits the next photo window.
+
+    Score = slot-count closeness + portrait/landscape count match + aspect fit,
+    plus a soft penalty for templates already used in this build.
+    """
+    if not window_photos:
+        return min(range(len(templates)), key=lambda i: (use_counts.get(templates[i]["path"], 0), i))
+
+    window_portrait = sum(1 for p in window_photos if p["orientation"] == "portrait")
+    window_landscape = sum(1 for p in window_photos if p["orientation"] == "landscape")
+
+    def score(index: int) -> tuple[float, int]:
+        template = templates[index]
+        profile = profiles.get(template["path"]) or profile_template([])
+        if profile["slot_count"]:
+            count_penalty = abs(profile["slot_count"] - len(window_photos))
+            orientation_penalty = abs(profile["portrait"] - window_portrait) + abs(
+                profile["landscape"] - window_landscape
+            )
+            aspect_penalty = _aspect_fit(profile["aspects"], window_photos)
+        else:
+            # Unknown layout: only use it when nothing better exists.
+            count_penalty = len(window_photos)
+            orientation_penalty = 0.0
+            aspect_penalty = 0.0
+        total = (
+            count_penalty
+            + orientation_penalty
+            + aspect_penalty * 2.0
+            + (TEMPLATE_REUSE_PENALTY if use_counts.get(template["path"], 0) else 0.0)
+        )
+        return total, index
+
+    return min(range(len(templates)), key=score)
+
+
 def _typical_slot_count(counts: list[int]) -> int:
     """Median slot count: robust against one unusually dense or sparse template."""
     if not counts:
@@ -200,21 +286,29 @@ def build_album_spreads(
     slot_detector_fn: Callable[..., list[list[int]]] | None = None,
     spread_count: int | None = None,
     expected_slots: int | None = None,
+    target_slots: int = DEFAULT_TARGET_SLOTS,
 ) -> list[Spread]:
-    """Build spread dicts by assigning photos into template slots.
+    """Build spread dicts with batch-aware template selection.
 
-    Matching is orientation-first (portrait/landscape/square from the aspect ratio)
-    then aspect-ratio similarity, and photos are not reused until every unique photo
-    has been placed once. When a template exposes fewer slots than expected, extra
-    spreads are generated (cycling templates) so no photo is silently dropped.
+    Photos are consumed in their original folder/filename order. For each sheet the
+    next window of up to ``target_slots`` photos is scored against every template
+    profile (slot count, portrait/landscape mix, aspect ratios) and the best-fitting
+    template - preferring ones not yet used in this build - is chosen. Photos are
+    matched to slots orientation-first, and sheets are added as needed so no photo is
+    silently dropped.
 
     Returns spreads compatible with project_io/exporter:
     {"template_path": str, "placements": [{"photo_id","photo_path","box",...}],
      "auto_build": {"slot_count", "expected_slots", "slot_shortfall", "photos_placed",
-                    "orientation_matches"}}
+                    "orientation_matches", "portrait_slots", "landscape_slots",
+                    "square_slots"}}
     """
     normalized_templates = _normalize_templates(templates)
     normalized_photos = _normalize_photos(photos)
+    try:
+        target_slots = max(1, int(target_slots))
+    except Exception:
+        target_slots = DEFAULT_TARGET_SLOTS
 
     if spread_count is None:
         spread_count = len(normalized_templates)
@@ -244,7 +338,8 @@ def build_album_spreads(
                 boxes = []
         boxes_by_path[path] = boxes
 
-    detected_counts = [len(boxes) for boxes in boxes_by_path.values() if boxes]
+    profiles = {path: profile_template(boxes) for path, boxes in boxes_by_path.items()}
+    detected_counts = [profile["slot_count"] for profile in profiles.values() if profile["slot_count"]]
     if expected_slots is not None:
         expected = max(1, int(expected_slots))
     else:
@@ -253,32 +348,35 @@ def build_album_spreads(
     # Conservative fallback when detection fails entirely.
     fallback = [[0, 0, 10800, 3600]] if not normalized_photos else [[0, 0, 5400, 3600], [5400, 0, 5400, 3600]]
 
-    used: set[int] = set()
-    use_counts: dict[int, int] = {index: 0 for index in range(len(normalized_photos))}
+    queue: list[int] = list(range(len(normalized_photos)))  # folder order preserved
+    photo_use_counts: dict[int, int] = {index: 0 for index in range(len(normalized_photos))}
+    template_use_counts: dict[str, int] = {path: 0 for path in boxes_by_path}
     spreads: list[Spread] = []
     spread_used_sets: list[set[int]] = []
 
-    # Phase A: place every unique photo once, adding sheets as needed.
+    # Phase A: consume the photo queue in order, choosing the best template per window.
     max_spreads = max(spread_count, 0) + len(normalized_photos) + len(normalized_templates)
-    while len(spreads) < max_spreads:
-        need_sheets = len(spreads) < spread_count
-        photos_left = len(used) < len(normalized_photos)
-        if not need_sheets and not photos_left:
-            break
-
-        template = normalized_templates[len(spreads) % len(normalized_templates)]
+    while len(spreads) < max_spreads and (queue or len(spreads) < spread_count):
+        window = queue[:target_slots]
+        template = normalized_templates[
+            _select_template(normalized_templates, profiles, [normalized_photos[i] for i in window], template_use_counts)
+        ]
         boxes = boxes_by_path[template["path"]] or fallback
+        # A template may expose more slots than the scoring window; allow filling them.
+        candidates = queue[: max(target_slots, len(boxes))]
         placements: list[Placement] = []
         spread_used: set[int] = set()
         for slot_index, box in enumerate(boxes):
-            photo_index = _pick_unused(box, normalized_photos, used, use_counts)
+            photo_index = _pick_from_candidates(box, candidates, normalized_photos, photo_use_counts)
             if photo_index is None:
                 break
             placements.append(_make_placement(slot_index, box, normalized_photos[photo_index]))
-            used.add(photo_index)
+            candidates.remove(photo_index)
+            queue.remove(photo_index)
             spread_used.add(photo_index)
-            use_counts[photo_index] += 1
+            photo_use_counts[photo_index] += 1
 
+        template_use_counts[template["path"]] = template_use_counts.get(template["path"], 0) + 1
         spreads.append({"template_path": template["path"], "placements": placements})
         spread_used_sets.append(spread_used)
 
@@ -289,16 +387,17 @@ def build_album_spreads(
             for slot_index, box in enumerate(boxes):
                 if slot_index < len(spread["placements"]):
                     continue
-                photo_index = _pick_reuse(box, normalized_photos, spread_used, use_counts)
+                photo_index = _pick_reuse(box, normalized_photos, spread_used, photo_use_counts)
                 if photo_index is None:
                     continue
                 spread["placements"].append(_make_placement(slot_index, box, normalized_photos[photo_index]))
                 spread_used.add(photo_index)
-                use_counts[photo_index] += 1
+                photo_use_counts[photo_index] += 1
 
     # Per-sheet report metadata.
     for spread in spreads:
         boxes = boxes_by_path.get(spread["template_path"]) or fallback
+        profile = profiles.get(spread["template_path"]) or profile_template([])
         placements = spread["placements"]
         matches = 0
         for placement in placements:
@@ -311,6 +410,9 @@ def build_album_spreads(
             "slot_shortfall": max(0, expected - len(boxes)),
             "photos_placed": len(placements),
             "orientation_matches": matches,
+            "portrait_slots": profile["portrait"],
+            "landscape_slots": profile["landscape"],
+            "square_slots": profile["square"],
         }
 
     for sheet_index, spread in enumerate(spreads, start=1):
@@ -324,9 +426,12 @@ def build_album_spreads(
             )
         else:
             logger.info(
-                "Sheet %d: %d slot(s), %d photo(s), %d orientation match(es)",
+                "Sheet %d: %d slot(s) (%dP/%dL/%dS), %d photo(s), %d orientation match(es)",
                 sheet_index,
                 meta["slot_count"],
+                meta["portrait_slots"],
+                meta["landscape_slots"],
+                meta["square_slots"],
                 meta["photos_placed"],
                 meta["orientation_matches"],
             )
@@ -334,4 +439,4 @@ def build_album_spreads(
     return spreads
 
 
-__all__ = ["build_album_spreads"]
+__all__ = ["build_album_spreads", "profile_template"]

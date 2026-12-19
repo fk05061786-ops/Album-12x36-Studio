@@ -436,6 +436,16 @@ def detect_slots(
             )
         except Exception:
             boxes = []
+    elif path.exists() and path.suffix.lower() in {".jpg", ".jpeg"}:
+        # JPG templates have no alpha; look for flat placeholder rectangles instead.
+        try:
+            from PIL import Image
+
+            with Image.open(path) as img:
+                source_width, source_height = img.width, img.height
+                boxes = _flat_region_boxes(img)
+        except Exception:
+            boxes = []
 
     if boxes and source_width and source_height:
         scaled = _scale_boxes(boxes, source_width, source_height, sheet_width, sheet_height)

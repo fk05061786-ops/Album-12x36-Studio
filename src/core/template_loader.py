@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-SUPPORTED_EXTENSIONS = {".png", ".psd"}
+SUPPORTED_EXTENSIONS = {".png", ".psd", ".jpg", ".jpeg"}
 TARGET_RATIO = 3.0  # 36x12
 RATIO_TOLERANCE = 0.12
 DEFAULT_THUMB_MAX_SIZE = (540, 180)
@@ -27,7 +27,7 @@ def _thumb_name(src: Path) -> str:
 
 def _read_size(path: Path) -> tuple[int | None, int | None]:
     suffix = path.suffix.lower()
-    if suffix == ".png":
+    if suffix in {".png", ".jpg", ".jpeg"}:
         from PIL import Image
 
         with Image.open(path) as img:

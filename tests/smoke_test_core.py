@@ -26,6 +26,7 @@ def check_template_loader():
     assert template_loader.scan_templates("/no/such/folder", recursive=True) == []
     assert ".png" in template_loader.SUPPORTED_EXTENSIONS
     assert ".psd" in template_loader.SUPPORTED_EXTENSIONS
+    assert ".jpg" in template_loader.SUPPORTED_EXTENSIONS
 
 
 def check_photo_manager():
@@ -102,21 +103,60 @@ def check_auto_album_matching():
     assert sum(spread["auto_build"]["orientation_matches"] for spread in spreads) == 24
     assert all(spread["auto_build"]["slot_count"] == 8 for spread in spreads)
 
-    # A template with fewer slots than expected must add sheets, not drop photos.
-    def mixed(path):
-        return eight_slots if path.endswith("t0.psd") else eight_slots[:4]
+    # Templates with fewer slots than expected must add sheets, not drop photos.
+    def small(_path):
+        return eight_slots[:4]
 
     # The shortfall warning is expected here; keep the smoke output clean.
     import logging
 
     logging.disable(logging.WARNING)
     try:
-        spreads = auto_album.build_album_spreads(templates, photos, slot_detector_fn=mixed, spread_count=3)
+        spreads = auto_album.build_album_spreads(
+            templates, photos, slot_detector_fn=small, spread_count=3, expected_slots=8
+        )
     finally:
         logging.disable(logging.NOTSET)
     placed = [p["photo_id"] for spread in spreads for p in spread["placements"]]
     assert len(spreads) > 3
     assert len(set(placed)) == 24
+    assert any(spread["auto_build"]["slot_shortfall"] for spread in spreads)
+
+
+def check_auto_album_batch_selection():
+    # 4 portrait + 4 landscape slots vs 8 landscape-only slots.
+    mixed_slots = [
+        [i * 1350, 0, 1350, 1800] for i in range(4)
+    ] + [
+        [i * 2700, 1800, 2700, 1800] for i in range(4)
+    ]
+    landscape_slots = [[i * 1350, 0, 1350, 900] for i in range(8)]
+
+    def detector(path):
+        return mixed_slots if path.endswith("mixed.psd") else landscape_slots
+
+    templates = [{"name": "8L", "path": "/tmp/8L.psd"}, {"name": "4P4L", "path": "/tmp/mixed.psd"}]
+    window = [
+        {"id": f"p{i}", "path": f"/tmp/p{i}.jpg", "width": 4000, "height": 6000}
+        for i in range(4)
+    ] + [
+        {"id": f"l{i}", "path": f"/tmp/l{i}.jpg", "width": 6000, "height": 4000}
+        for i in range(4)
+    ]
+
+    spreads = auto_album.build_album_spreads(
+        templates, window, slot_detector_fn=detector, spread_count=2, target_slots=8
+    )
+    # The 4P+4L window must pick the 4P+4L template over the 8L one.
+    assert spreads[0]["template_path"] == "/tmp/mixed.psd", spreads[0]["template_path"]
+    assert spreads[0]["auto_build"]["orientation_matches"] == 8
+    # The unused template is preferred for the next sheet.
+    assert spreads[1]["template_path"] == "/tmp/8L.psd", spreads[1]["template_path"]
+
+    profile = auto_album.profile_template(mixed_slots)
+    assert profile["slot_count"] == 8
+    assert (profile["portrait"], profile["landscape"], profile["square"]) == (4, 4, 0)
+    assert len(profile["aspects"]) == 8
 
 
 if __name__ == "__main__":
@@ -128,4 +168,5 @@ if __name__ == "__main__":
     check("exporter", check_exporter)
     check("auto_album", check_auto_album)
     check("auto_album matching", check_auto_album_matching)
+    check("auto_album batch selection", check_auto_album_batch_selection)
     print("ALL_CORE_SMOKE_TESTS_PASSED")

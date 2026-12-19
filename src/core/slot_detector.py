@@ -8,6 +8,13 @@ SHEET_HEIGHT_PX = 3600
 MIN_BOX_PX = 200
 MAX_BOXES = 12
 
+# Composite placeholder analysis runs on a downscaled copy for speed.
+MAX_ANALYSIS_WIDTH = 1350
+PLACEHOLDER_MIN_FRACTION = 0.003  # of the whole sheet
+PLACEHOLDER_MAX_FRACTION = 0.35
+PLACEHOLDER_FILL_RATIO = 0.85  # component pixels / bounding box area
+PLACEHOLDER_DOMINANT_FRACTION = 0.6  # most common colour share inside a placeholder
+
 # Layer names that usually mark a photo drop zone in album templates.
 PHOTO_LAYER_HINTS = (
     "photo",
@@ -94,6 +101,155 @@ def _runs(values: list[int], length: int) -> list[tuple[int, int]]:
     return runs[:MAX_BOXES]
 
 
+class _UnionFind:
+    """Tiny union-find used to label flat colour regions."""
+
+    def __init__(self) -> None:
+        self.parent: list[int] = []
+
+    def add(self) -> int:
+        self.parent.append(len(self.parent))
+        return len(self.parent) - 1
+
+    def find(self, label: int) -> int:
+        parent = self.parent
+        root = label
+        while parent[root] != root:
+            root = parent[root]
+        while parent[label] != root:
+            parent[label], label = root, parent[label]
+        return root
+
+    def union(self, a: int, b: int) -> None:
+        root_a, root_b = self.find(a), self.find(b)
+        if root_a != root_b:
+            self.parent[root_b] = root_a
+
+
+def _is_strong_color(key: tuple[int, int, int]) -> bool:
+    """Dark or saturated colours are placeholder fills, not page background."""
+    red, green, blue = (channel * 16 + 8 for channel in key)
+    return max(red, green, blue) <= 110 or (max(red, green, blue) - min(red, green, blue)) >= 40
+
+
+def _flat_region_boxes(image) -> list[list[int]]:
+    """Find large flat-colour rectangular regions (photo placeholders) in a composite.
+
+    A run-length connected component pass groups equal quantised colours; components
+    are kept when they are big, rectangular, flat and not edge-to-edge strips.
+    """
+    from PIL import Image
+
+    original_width, original_height = image.size
+    img = image.convert("RGB")
+    width, height = img.size
+    if width <= 0 or height <= 0:
+        return []
+
+    scale = min(1.0, MAX_ANALYSIS_WIDTH / width)
+    if scale < 1.0:
+        # NEAREST keeps hard placeholder edges intact; smoothing merges adjacent boxes.
+        img = img.resize(
+            (max(1, round(width * scale)), max(1, round(height * scale))),
+            Image.Resampling.NEAREST,
+        )
+        width, height = img.size
+
+    raw = img.tobytes()
+    keys = [(raw[i] >> 4, raw[i + 1] >> 4, raw[i + 2] >> 4) for i in range(0, len(raw), 3)]
+
+    union_find = _UnionFind()
+    run_rows: list[list[tuple[int, int, int, tuple[int, int, int]]]] = []
+    previous: list[tuple[int, int, int, tuple[int, int, int]]] = []
+    for y in range(height):
+        row = y * width
+        runs = []
+        x = 0
+        while x < width:
+            key = keys[row + x]
+            start = x
+            while x < width and keys[row + x] == key:
+                x += 1
+            label = union_find.add()
+            runs.append((label, start, x, key))
+        for label, start, end, key in runs:
+            for other, other_start, other_end, other_key in previous:
+                if other_key == key and start < other_end and other_start < end:
+                    union_find.union(label, other)
+        run_rows.append(runs)
+        previous = runs
+
+    stats: dict[int, dict] = {}
+    for y, runs in enumerate(run_rows):
+        for label, start, end, key in runs:
+            root = union_find.find(label)
+            entry = stats.get(root)
+            if entry is None:
+                stats[root] = {"key": key, "area": end - start, "bounds": [start, y, end, y + 1]}
+            else:
+                entry["area"] += end - start
+                bounds = entry["bounds"]
+                bounds[0] = min(bounds[0], start)
+                bounds[2] = max(bounds[2], end)
+                bounds[3] = y + 1
+
+    total = width * height
+    candidates: list[tuple[int, list[int], tuple[int, int, int]]] = []
+    for entry in stats.values():
+        left, top, right, bottom = entry["bounds"]
+        box_width, box_height = right - left, bottom - top
+        if box_width <= 0 or box_height <= 0:
+            continue
+        area_fraction = entry["area"] / total
+        if not (PLACEHOLDER_MIN_FRACTION <= area_fraction <= PLACEHOLDER_MAX_FRACTION):
+            continue
+        if entry["area"] / (box_width * box_height) < PLACEHOLDER_FILL_RATIO:
+            continue
+        if box_width < width * 0.02 or box_height < height * 0.02:
+            continue
+        # Full-width/full-height strips are background or edge bars, not slots.
+        if box_width >= width * 0.95 or box_height >= height * 0.95:
+            continue
+        candidates.append((entry["area"], [left, top, box_width, box_height], entry["key"]))
+
+    def is_flat(box: list[int]) -> bool:
+        left, top, box_width, box_height = box
+        crop = img.crop((left, top, left + box_width, top + box_height))
+        colors = crop.getcolors(maxcolors=crop.width * crop.height)
+        if not colors:
+            return False
+        # One colour must dominate: flat fills pass, gradients/photo content fail.
+        dominant = max(count for count, _color in colors)
+        return dominant / (crop.width * crop.height) >= PLACEHOLDER_DOMINANT_FRACTION
+
+    candidates = [item for item in candidates if is_flat(item[1])]
+    strong = [item for item in candidates if _is_strong_color(item[2])]
+    if strong:
+        candidates = strong
+
+    candidates.sort(key=lambda item: -item[0])
+    kept: list[tuple[int, list[int], tuple[int, int, int]]] = []
+    for area, box, key in candidates:
+        if any(_overlap_ratio(box, other) >= 0.85 for _, other, _ in kept):
+            continue
+        kept.append((area, box, key))
+        if len(kept) >= MAX_BOXES:
+            break
+    kept.sort(key=lambda item: (item[1][1], item[1][0]))
+
+    scale_x = original_width / width
+    scale_y = original_height / height
+    return [
+        [
+            int(round(box[0] * scale_x)),
+            int(round(box[1] * scale_y)),
+            max(1, int(round(box[2] * scale_x))),
+            max(1, int(round(box[3] * scale_y))),
+        ]
+        for _, box, _ in kept
+    ]
+
+
 def _clamp_box(box, doc_width: int, doc_height: int) -> list[int] | None:
     left, top, right, bottom = (int(round(float(v))) for v in box)
     left, top = max(0, left), max(0, top)
@@ -114,6 +270,29 @@ def _overlap_ratio(a: list[int], b: list[int]) -> float:
     intersection = (right - left) * (bottom - top)
     smaller = min(aw * ah, bw * bh)
     return intersection / smaller if smaller else 0.0
+
+
+def _composite_boxes(psd) -> list[list[int]]:
+    """Placeholder boxes read from the PSD composite (document coordinates)."""
+    composite = None
+    try:
+        composite = psd.composite()
+    except Exception:
+        composite = None
+    if composite is None:
+        try:
+            composite = psd.composite(force=True)
+        except Exception:
+            composite = None
+    if composite is None:
+        return []
+    try:
+        # The composite is document sized, so boxes are already in PSD coordinates.
+        return _flat_region_boxes(composite)
+    finally:
+        close = getattr(composite, "close", None)
+        if callable(close):
+            close()
 
 
 def _is_uniform_fill(layer, doc_width: int, doc_height: int) -> bool:
@@ -143,7 +322,12 @@ def _is_uniform_fill(layer, doc_width: int, doc_height: int) -> bool:
 def _detect_psd_layout(
     path_str: str, mtime_ns: int, file_size: int
 ) -> tuple[int, int, tuple[tuple[int, int, int, int], ...]]:
-    """Extract slot boxes from a PSD's layer structure (document coordinates)."""
+    """Extract slot boxes from a PSD (document coordinates).
+
+    The composite is analysed first for flat placeholder rectangles; layer hints
+    (named placeholders, smart objects, clipping masks, flat colour layers) are only
+    used when the composite yields nothing.
+    """
     from psd_tools import PSDImage
 
     psd = PSDImage.open(path_str)
@@ -151,43 +335,47 @@ def _detect_psd_layout(
     if doc_width <= 0 or doc_height <= 0:
         return 0, 0, ()
 
-    candidates: list[tuple[int, list[int]]] = []
+    boxes = _composite_boxes(psd)
 
-    def add(raw_box, priority: int) -> None:
-        box = _clamp_box(raw_box, doc_width, doc_height)
-        if box is not None:
-            candidates.append((priority, box))
+    if not boxes:
+        candidates: list[tuple[int, list[int]]] = []
 
-    for layer in psd.descendants():
-        try:
-            bbox = getattr(layer, "bbox", None)
-            if not bbox:
+        def add(raw_box, priority: int) -> None:
+            box = _clamp_box(raw_box, doc_width, doc_height)
+            if box is not None:
+                candidates.append((priority, box))
+
+        for layer in psd.descendants():
+            try:
+                bbox = getattr(layer, "bbox", None)
+                if not bbox:
+                    continue
+                name = str(getattr(layer, "name", "") or "").lower()
+                kind = str(getattr(layer, "kind", "") or "")
+                if any(hint in name for hint in PHOTO_LAYER_HINTS):
+                    # Named placeholders/groups are the strongest signal.
+                    add(bbox, 3)
+                elif kind == "smartobject":
+                    add(bbox, 2)
+                elif bool(getattr(layer, "clipping", False)):
+                    # Clipped layers are usually the photo layer above a frame mask.
+                    add(bbox, 2)
+                elif kind == "pixel" and getattr(layer, "visible", True) and _is_uniform_fill(layer, doc_width, doc_height):
+                    # Flat colour blocks are the classic empty photo placeholder.
+                    add(bbox, 1)
+            except Exception:
                 continue
-            name = str(getattr(layer, "name", "") or "").lower()
-            kind = str(getattr(layer, "kind", "") or "")
-            if any(hint in name for hint in PHOTO_LAYER_HINTS):
-                # Named placeholders/groups are the strongest signal.
-                add(bbox, 3)
-            elif kind == "smartobject":
-                add(bbox, 2)
-            elif bool(getattr(layer, "clipping", False)):
-                # Clipped layers are usually the photo layer above a frame mask.
-                add(bbox, 2)
-            elif kind == "pixel" and getattr(layer, "visible", True) and _is_uniform_fill(layer, doc_width, doc_height):
-                # Flat colour blocks are the classic empty photo placeholder.
-                add(bbox, 1)
-        except Exception:
-            continue
 
-    candidates.sort(key=lambda entry: (-entry[0], entry[1][2] * entry[1][3]))
-    accepted: list[list[int]] = []
-    for _priority, box in candidates:
-        if any(_overlap_ratio(box, kept) >= 0.8 for kept in accepted):
-            continue
-        accepted.append(box)
-        if len(accepted) >= MAX_BOXES:
-            break
-    return doc_width, doc_height, tuple(tuple(box) for box in accepted)
+        candidates.sort(key=lambda entry: (-entry[0], entry[1][2] * entry[1][3]))
+        for _priority, box in candidates:
+            if any(_overlap_ratio(box, kept) >= 0.8 for kept in boxes):
+                continue
+            boxes.append(box)
+            if len(boxes) >= MAX_BOXES:
+                break
+
+    boxes.sort(key=lambda box: (box[1], box[0]))
+    return doc_width, doc_height, tuple(tuple(box) for box in boxes)
 
 
 def _scale_boxes(
@@ -222,9 +410,10 @@ def detect_slots(
 ) -> list[list[int]]:
     """Detect photo slots in a 12x36 PNG/PSD template, falling back to a preset grid.
 
-    PNG templates use alpha transparency. PSD templates use their layer structure:
-    name hints (photo/placeholder/frame/...), smart objects, clipping masks and flat
-    colour placeholder layers. The preset grid is only used when nothing is detected.
+    PNG templates use alpha transparency. PSD templates analyse the composite for
+    flat placeholder rectangles, then the layer structure (name hints, smart objects,
+    clipping masks, flat colour layers). The preset grid is only used when nothing
+    is detected.
     """
     path = Path(template_path)
     boxes: list[list[int]] = []

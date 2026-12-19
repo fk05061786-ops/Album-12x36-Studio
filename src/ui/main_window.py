@@ -441,7 +441,7 @@ class MainWindow(QMainWindow):
             return
         self._sync_spread_template(path)
         self.canvas.set_template(path)
-        slots = detect_slots(path, expected_count=4)
+        slots = detect_slots(path)
         self.canvas.set_slots(slots)
         # keep existing placements where possible (same slot count); trim extras
         spread = self._ensure_spread()
@@ -526,7 +526,7 @@ class MainWindow(QMainWindow):
         template_path = str(spread.get("template_path") or "")
         if template_path:
             self.canvas.set_template(template_path)
-            slots = detect_slots(template_path, expected_count=4)
+            slots = detect_slots(template_path)
             self.canvas.set_slots(slots)
         else:
             self.canvas.set_template("")

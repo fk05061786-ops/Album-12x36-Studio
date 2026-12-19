@@ -149,6 +149,11 @@ class CanvasView(QGraphicsView):
             if len(box) != 4:
                 continue
             x, y, w, h = (int(v) for v in box)
+            # Clamp to the 12x36 sheet so slots (and their photos) cannot float outside.
+            x = max(0, min(x, SHEET_WIDTH_PX - 1))
+            y = max(0, min(y, SHEET_HEIGHT_PX - 1))
+            w = max(1, min(w, SHEET_WIDTH_PX - x))
+            h = max(1, min(h, SHEET_HEIGHT_PX - y))
             slot = SlotRectItem(QRectF(x, y, w, h), index)
             self._scene.addItem(slot)
             self._slots.append(slot)

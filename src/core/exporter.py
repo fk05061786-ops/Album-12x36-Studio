@@ -22,6 +22,11 @@ def _load_pil():
 
 def _fit_placement(img, box, zoom: float, pan_x: float, pan_y: float, rotation: float, Image, ImageOps):
     x, y, w, h = (int(round(float(v))) for v in box)
+    # Keep every placement strictly inside the 12x36 sheet.
+    x = max(0, min(x, SHEET_WIDTH_PX - 1))
+    y = max(0, min(y, SHEET_HEIGHT_PX - 1))
+    w = max(1, min(w, SHEET_WIDTH_PX - x))
+    h = max(1, min(h, SHEET_HEIGHT_PX - y))
     if w <= 0 or h <= 0:
         return None
 

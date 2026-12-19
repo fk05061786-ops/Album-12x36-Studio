@@ -164,6 +164,14 @@ def _normalize_boxes(boxes: Any) -> list[list[int]]:
     return normalized
 
 
+def _typical_slot_count(counts: list[int]) -> int:
+    """Median slot count: robust against one unusually dense or sparse template."""
+    if not counts:
+        return 4
+    ordered = sorted(counts)
+    return max(1, ordered[len(ordered) // 2])
+
+
 def _make_placement(slot_index: int, box: list[int], photo: dict[str, Any]) -> Placement:
     return {
         "slot_index": slot_index,
@@ -230,10 +238,8 @@ def build_album_spreads(
     detected_counts = [len(boxes) for boxes in boxes_by_path.values() if boxes]
     if expected_slots is not None:
         expected = max(1, int(expected_slots))
-    elif detected_counts:
-        expected = max(detected_counts)
     else:
-        expected = 4
+        expected = _typical_slot_count(detected_counts)
 
     # Conservative fallback when detection fails entirely.
     fallback = [[0, 0, 10800, 3600]] if not normalized_photos else [[0, 0, 5400, 3600], [5400, 0, 5400, 3600]]

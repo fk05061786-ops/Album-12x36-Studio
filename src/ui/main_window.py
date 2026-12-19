@@ -73,7 +73,8 @@ class MainWindow(QMainWindow):
         ]
         toolbar = QToolBar("Main", self)
         toolbar.setMovable(False)
-        toolbar.setSpacing(8)
+        if toolbar.layout() is not None:
+            toolbar.layout().setSpacing(8)
         toolbar.setIconSize(QSize(16, 16))
         self.addToolBar(toolbar)
 

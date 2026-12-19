@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.core import exporter, photo_manager, slot_detector, template_loader  # noqa: E402
+from src.core import auto_album, exporter, photo_manager, slot_detector, template_loader  # noqa: E402
 from src.utils import project_io  # noqa: E402
 
 
@@ -23,6 +23,7 @@ def check_no_pyside():
 
 def check_template_loader():
     assert template_loader.scan_templates("/no/such/folder") == []
+    assert template_loader.scan_templates("/no/such/folder", recursive=True) == []
     assert ".png" in template_loader.SUPPORTED_EXTENSIONS
     assert ".psd" in template_loader.SUPPORTED_EXTENSIONS
 
@@ -57,6 +58,19 @@ def check_exporter():
     assert callable(exporter.export_project_sheets)
 
 
+def check_auto_album():
+    spreads = auto_album.build_album_spreads(
+        templates=[{"name": "T", "path": "/tmp/t.png"}],
+        photos=[{"id": "1", "path": "/tmp/p.jpg", "width": 4000, "height": 3000}],
+        slot_detector_fn=lambda _p: [[0, 0, 5400, 3600], [5400, 0, 5400, 3600]],
+        spread_count=1,
+    )
+    assert len(spreads) == 1
+    assert spreads[0]["template_path"] == "/tmp/t.png"
+    assert spreads[0]["placements"][0]["photo_path"] == "/tmp/p.jpg"
+    assert spreads[0]["placements"][0]["slot_index"] == 0
+
+
 if __name__ == "__main__":
     check("no PySide6 at import", check_no_pyside)
     check("template_loader", check_template_loader)
@@ -64,4 +78,5 @@ if __name__ == "__main__":
     check("project_io", check_project_io)
     check("slot_detector", check_slot_detector)
     check("exporter", check_exporter)
+    check("auto_album", check_auto_album)
     print("ALL_CORE_SMOKE_TESTS_PASSED")

@@ -87,7 +87,12 @@ def detect_slots(
     sheet_width: int = SHEET_WIDTH_PX,
     sheet_height: int = SHEET_HEIGHT_PX,
 ) -> list[list[int]]:
-    """Detect photo slots in a 12x36 PNG template, falling back to a preset grid."""
+    """Detect photo slots in a 12x36 PNG template, falling back to a preset grid.
+
+    PNG alpha transparency is used when available. PSD slot detection is not attempted
+    headlessly here (complex layered masks); callers should pass expected_count so the
+    preset grid matches the intended layout.
+    """
     path = Path(template_path)
     if path.exists() and path.suffix.lower() == ".png":
         try:
@@ -97,16 +102,26 @@ def detect_slots(
                 scale_y = sheet_height / max(1, _image_height(path))
                 scaled = [
                     [
-                        int(round(x * scale_x)),
-                        int(round(y * scale_y)),
-                        int(round(w * scale_x)),
-                        int(round(h * scale_y)),
+                        max(0, int(round(x * scale_x))),
+                        max(0, int(round(y * scale_y))),
+                        max(1, int(round(w * scale_x))),
+                        max(1, int(round(h * scale_y))),
                     ]
                     for x, y, w, h in boxes
                 ]
-                if expected_count:
-                    return scaled[: max(1, int(expected_count))]
-                return scaled
+                # Keep only sane, in-bounds rects.
+                clamped: list[list[int]] = []
+                for x, y, w, h in scaled:
+                    if x >= sheet_width or y >= sheet_height:
+                        continue
+                    w = min(w, sheet_width - x)
+                    h = min(h, sheet_height - y)
+                    if w >= MIN_BOX_PX and h >= MIN_BOX_PX:
+                        clamped.append([x, y, w, h])
+                if clamped:
+                    if expected_count:
+                        return clamped[: max(1, int(expected_count))]
+                    return clamped
         except Exception:
             pass
 

@@ -104,30 +104,34 @@ def _resample_lanczos():
     return getattr(getattr(Image, "Resampling", Image), "LANCZOS")
 
 
+def _iter_template_files(root: Path, recursive: bool) -> list[Path]:
+    candidates = root.rglob("*") if recursive else root.iterdir()
+    files = [p for p in candidates if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS]
+    return sorted(files, key=lambda p: str(p.relative_to(root)).lower())
+
+
 def scan_templates(
     folder: str | Path,
     cache_dir: str | Path = "cache",
     thumb_max_size: tuple[int, int] = DEFAULT_THUMB_MAX_SIZE,
     only_12x36: bool = True,
+    recursive: bool = True,
 ) -> list[dict[str, Any]]:
     """Scan a folder for PNG/PSD templates and return template info dicts.
 
     Each dict contains: name, path, format, width, height, is_12x36, thumbnail, error.
-    Thumbnails are cached as low-res JPEGs in cache_dir. PSDs are loaded via
-    psd_tools.PSDImage.open() and normalized to RGB for thumbnail caching.
+    Scans recursively (case-insensitive by suffix normalization) so PSD/PNG files in
+    nested folders are discovered. Thumbnails are cached as low-res JPEGs in cache_dir.
+    PSDs are loaded via psd_tools.PSDImage.open() and normalized to RGB for thumbnail caching.
     """
     root = Path(folder)
     cache = Path(cache_dir)
     if not root.exists() or not root.is_dir():
         return []
+    cache.mkdir(parents=True, exist_ok=True)
 
     templates: list[dict[str, Any]] = []
-    for path in sorted(root.iterdir()):
-        if not path.is_file():
-            continue
-        suffix = path.suffix.lower()
-        if suffix not in SUPPORTED_EXTENSIONS:
-            continue
+    for path in _iter_template_files(root, recursive):
 
         info: dict[str, Any] = {
             "name": path.stem,

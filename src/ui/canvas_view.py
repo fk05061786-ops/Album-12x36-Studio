@@ -78,16 +78,18 @@ class CanvasView(QGraphicsView):
         self.fitInView(self.scene_rect(), Qt.AspectRatioMode.KeepAspectRatio)
 
     def set_template(self, image_path: str) -> None:
-        pixmap = QPixmap(image_path)
-        if not pixmap.isNull():
-            self._sheet_item.setPixmap(
-                pixmap.scaled(
-                    SHEET_WIDTH_PX,
-                    SHEET_HEIGHT_PX,
-                    Qt.AspectRatioMode.IgnoreAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
+        pixmap = QPixmap(image_path) if image_path else QPixmap()
+        if pixmap.isNull():
+            self._sheet_item.setPixmap(QPixmap())
+            return
+        self._sheet_item.setPixmap(
+            pixmap.scaled(
+                SHEET_WIDTH_PX,
+                SHEET_HEIGHT_PX,
+                Qt.AspectRatioMode.IgnoreAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
             )
+        )
 
     def set_photo_in_slot(self, slot_index: int, image_path: str) -> None:
         if not 0 <= slot_index < len(self._slots):

@@ -30,3 +30,13 @@ Status: IN PROGRESS
 5. Try a PSD template to confirm `psd-tools` compositing and the clear missing-dependency error if the package is absent.
 
 Result: ALL 8 TASKS COMPLETE.
+
+## FINAL_MOBILE_PASS
+
+- Static pass (no pip installs, no GUI launch): inspected/fixed core + UI wiring for Termux/Windows handoff.
+- `src/core/template_loader.py`: added recursive, case-insensitive PNG/PSD scan (`rglob` when `recursive=True`), ensured thumbnail cache dir is created, kept per-file `error` reporting and safe JPEG thumbnail naming.
+- `src/core/slot_detector.py`: PNG alpha slot rects now clamped/in-bounds before return; PSD/flat templates fall back to preset grid (documented).
+- `src/core/exporter.py`: verified 12x36 @ 300 DPI constants (`10800x3600`, saves JPEG `dpi=(300,300)`); kept `photo_path`/legacy `path` fallback; fixed zoom+pan application to crop the zoomed image by pan offsets before paste (rotation preserved).
+- `src/ui/main_window.py` + `src/ui/canvas_view.py`: confirmed PySide6 imports/signals/slots, `QToolBar`/`QAction` wiring, `Auto-Build Album` action connected, drag-drop URL -> `photo_dropped` -> placement update, spread strip refresh on build/select/add/duplicate/delete; canvas clears template pixmap when path is empty/invalid.
+- Tests updated: `tests/smoke_test_core.py` now covers `auto_album` and recursive template scan args.
+- Verification: `python3 -m py_compile $(find src tests -name '*.py' -print | sort)` PASS; `python3 tests/smoke_test_core.py` PASS (`ALL_CORE_SMOKE_TESTS_PASSED`).

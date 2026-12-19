@@ -31,13 +31,17 @@ def _fit_placement(img, box, zoom: float, pan_x: float, pan_y: float, rotation: 
     fitted = ImageOps.fit(fitted.convert("RGB"), (w, h), method=Image.Resampling.LANCZOS)
 
     zoom_factor = max(1.0, float(zoom or 1.0))
-    if zoom_factor > 1.0:
+    pan_x_val = max(0.0, float(pan_x or 0.0))
+    pan_y_val = max(0.0, float(pan_y or 0.0))
+    if zoom_factor > 1.0 or pan_x_val or pan_y_val:
         zw, zh = int(round(w * zoom_factor)), int(round(h * zoom_factor))
-        fitted = ImageOps.fit(fitted, (zw, zh), method=Image.Resampling.LANCZOS)
+        fitted = ImageOps.fit(fitted, (max(w, zw), max(h, zh)), method=Image.Resampling.LANCZOS)
+        # Crop a slot-sized window from the zoomed image using pan offsets.
+        left = int(round(min(max(0.0, pan_x_val), max(0, fitted.width - w))))
+        top = int(round(min(max(0.0, pan_y_val), max(0, fitted.height - h))))
+        fitted = fitted.crop((left, top, left + w, top + h))
 
-    offset_x = int(x - max(0.0, float(pan_x or 0.0)))
-    offset_y = int(y - max(0.0, float(pan_y or 0.0)))
-    return fitted, (offset_x, offset_y), (x, y, w, h)
+    return fitted, (x, y), (x, y, w, h)
 
 
 def _apply_template(canvas, template_path: str | Path, Image) -> None:

@@ -8,6 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+<<<<<<< HEAD
 from src.core import (  # noqa: E402
     auto_album,
     exporter,
@@ -17,6 +18,9 @@ from src.core import (  # noqa: E402
     slot_overrides,
     template_loader,
 )
+=======
+from src.core import auto_album, exporter, photo_manager, slot_detector, smart_crop, template_loader  # noqa: E402
+>>>>>>> 2b0be6f (Part 3: Add smart face-aware cropping and align preview crop math)
 from src.utils import project_io  # noqa: E402
 
 
@@ -280,6 +284,7 @@ def check_auto_album():
     assert spreads[0]["placements"][0]["slot_index"] == 0
 
 
+<<<<<<< HEAD
 def check_auto_album_matching():
     photos = [
         {
@@ -450,6 +455,17 @@ def check_auto_album_psd_first():
     assert meta["planned_sheets"] == 1, meta
     assert meta["photo_total"] == 8, meta
     assert meta["target_slots"] == 8, meta
+=======
+def check_smart_crop():
+    assert smart_crop.detect_faces("/no/such.jpg") == []
+    assert smart_crop.compute_smart_crop_pan((4000, 3000), (2000, 1500), [], 1.05) == (0, 0)
+    assert smart_crop.compute_smart_crop_pan(
+        (4000, 3000), (2000, 1500), [[3200, 1000, 600, 800]], 1.2
+    ) == (400, 90)
+    assert smart_crop.compute_smart_crop_pan(
+        (4000, 4000), (1000, 2000), [[3000, 1800, 500, 500]], 1.5
+    ) == (500, 538)
+>>>>>>> 2b0be6f (Part 3: Add smart face-aware cropping and align preview crop math)
 
 
 if __name__ == "__main__":
@@ -462,6 +478,7 @@ if __name__ == "__main__":
     check("psd_compositor", check_psd_compositor)
     check("exporter layer order", check_exporter_layer_order)
     check("exporter", check_exporter)
+    check("smart_crop", check_smart_crop)
     check("auto_album", check_auto_album)
     check("auto_album matching", check_auto_album_matching)
     check("auto_album batch selection", check_auto_album_batch_selection)

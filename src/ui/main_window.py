@@ -31,9 +31,14 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+<<<<<<< HEAD
 from src.core.auto_album import build_album_spreads, plan_sheet_count
+=======
+from src.core.auto_album import SMART_CROP_ZOOM, build_album_spreads
+>>>>>>> 2b0be6f (Part 3: Add smart face-aware cropping and align preview crop math)
 from src.core.exporter import export_project_sheets, render_12x36_sheet
 from src.core.photo_manager import scan_photos
+from src.core.smart_crop import compute_smart_crop_pan, detect_faces, open_photo
 from src.core.slot_detector import detect_slots
 from src.core.slot_overrides import delete_slot_override, has_slot_override, save_slot_override
 from src.core.template_loader import scan_templates
@@ -348,13 +353,15 @@ class MainWindow(QMainWindow):
 
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
+        self.smart_crop_btn = QPushButton("Smart Crop")
+        self.smart_crop_btn.clicked.connect(self.smart_crop_selected_slot)
         self.rotate90_btn = QPushButton("Rotate 90°")
         self.rotate90_btn.clicked.connect(self.rotate_selected_slot)
         self.reset_btn = QPushButton("Reset Fit")
         self.reset_btn.clicked.connect(self.reset_selected_slot)
         self.clear_btn = QPushButton("Clear Slot")
         self.clear_btn.clicked.connect(self.clear_selected_slot)
-        for b in (self.rotate90_btn, self.reset_btn, self.clear_btn):
+        for b in (self.smart_crop_btn, self.rotate90_btn, self.reset_btn, self.clear_btn):
             btn_row.addWidget(b)
         insp.addLayout(btn_row, 7, 0, 1, 4)
         right_layout.addWidget(inspector)
@@ -912,7 +919,16 @@ class MainWindow(QMainWindow):
         self.slot_label.setText(
             f"Slot {self.selected_slot + 1} selected" if has_slot else "No slot selected"
         )
-        for w in (self.zoom_spin, self.pan_x_spin, self.pan_y_spin, self.rotate_spin, self.rotate90_btn, self.reset_btn, self.clear_btn):
+        for w in (
+            self.smart_crop_btn,
+            self.zoom_spin,
+            self.pan_x_spin,
+            self.pan_y_spin,
+            self.rotate_spin,
+            self.rotate90_btn,
+            self.reset_btn,
+            self.clear_btn,
+        ):
             w.setEnabled(has_photo)
 
         # block signals while populating
@@ -981,6 +997,57 @@ class MainWindow(QMainWindow):
             self.rotate_spin.setValue(self.rotate_spin.value() - 360)
         self._apply_inspector_changes()
         self.statusBar().showMessage("Slot rotated 90°", 1500)
+
+    def smart_crop_selected_slot(self) -> None:
+        if self.selected_slot < 0:
+            self.statusBar().showMessage("Select a slot first", 2000)
+            return
+        current = self._current_placement()
+        photo_path = str((current or {}).get("photo_path") or "")
+        if not current or not photo_path:
+            self.statusBar().showMessage("Place a photo in the slot first", 2500)
+            return
+        box = self._slot_box(self.selected_slot)
+        slot_w, slot_h = int(box[2]), int(box[3])
+        if slot_w <= 0 or slot_h <= 0:
+            self.statusBar().showMessage("Slot has no size yet", 2500)
+            return
+        try:
+            faces = detect_faces(photo_path)
+            if not faces:
+                self.statusBar().showMessage("No faces found; crop unchanged", 2500)
+                return
+            photo = open_photo(photo_path)
+            try:
+                photo_size = (photo.width, photo.height)
+            finally:
+                photo.close()
+        except Exception as exc:
+            self.statusBar().showMessage(f"Smart Crop unavailable: {exc}", 3000)
+            return
+
+        zoom = max(float((current or {}).get("zoom", 1.0) or 1.0), SMART_CROP_ZOOM)
+        rotation = float((current or {}).get("rotation", 0.0) or 0.0)
+        pan_x, pan_y = compute_smart_crop_pan(
+            photo_size,
+            (slot_w, slot_h),
+            faces,
+            zoom=zoom,
+            rotation=rotation,
+        )
+        spread = self._ensure_spread()
+        placements = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict)]
+        for p in placements:
+            if int(p.get("slot_index", -1)) == self.selected_slot:
+                p["zoom"] = zoom
+                p["pan_x"] = float(pan_x)
+                p["pan_y"] = float(pan_y)
+                p["box"] = box
+                self._sync_spread_placements(placements)
+                self.canvas.refresh_slot_from_placement(self.selected_slot, p)
+                self._sync_inspector()
+                self.statusBar().showMessage("Smart Crop applied", 2500)
+                return
 
     def clear_selected_slot(self) -> None:
         if self.selected_slot < 0:

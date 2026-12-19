@@ -5,9 +5,12 @@ import math
 from pathlib import Path
 from typing import Any, Callable
 
+from src.core.smart_crop import compute_smart_crop_pan, detect_faces, open_photo
+
 Spread = dict[str, Any]
 Placement = dict[str, Any]
 
+<<<<<<< HEAD
 # Width/height beyond this factor counts as a clear orientation.
 ORIENTATION_TOLERANCE = 1.05
 # Penalty used when a photo or slot has no usable dimensions.
@@ -18,6 +21,11 @@ REUSE_PENALTY_PSD = 0.0
 REUSE_PENALTY_OTHER = 3.0
 # Default photo window used to choose a template for the next sheet.
 DEFAULT_TARGET_SLOTS = 8
+=======
+# A small zoom gives pan room so detected faces can actually be framed.
+SMART_CROP_ZOOM = 1.05
+
+>>>>>>> 2b0be6f (Part 3: Add smart face-aware cropping and align preview crop math)
 
 logger = logging.getLogger(__name__)
 
@@ -325,8 +333,12 @@ def build_album_spreads(
     photos: list[Any],
     slot_detector_fn: Callable[..., list[list[int]]] | None = None,
     spread_count: int | None = None,
+<<<<<<< HEAD
     expected_slots: int | None = None,
     target_slots: int = DEFAULT_TARGET_SLOTS,
+=======
+    smart_crop: bool = True,
+>>>>>>> 2b0be6f (Part 3: Add smart face-aware cropping and align preview crop math)
 ) -> list[Spread]:
     """Build spread dicts with batch-aware template selection.
 
@@ -419,11 +431,52 @@ def build_album_spreads(
             photo_index = _pick_from_candidates(box, candidates, normalized_photos, photo_use_counts)
             if photo_index is None:
                 break
+<<<<<<< HEAD
             placements.append(_make_placement(slot_index, box, normalized_photos[photo_index]))
             candidates.remove(photo_index)
             queue.remove(photo_index)
             spread_used.add(photo_index)
             photo_use_counts[photo_index] += 1
+=======
+            photo = normalized_photos[photo_idx]
+            zoom = 1.0
+            pan_x = 0.0
+            pan_y = 0.0
+            if smart_crop:
+                faces = detect_faces(photo["path"])
+                if faces:
+                    try:
+                        oriented = open_photo(photo["path"])
+                        photo_size = oriented.size
+                        close = getattr(oriented, "close", None)
+                        if callable(close):
+                            close()
+                    except Exception:
+                        photo_size = (photo.get("width") or box[2], photo.get("height") or box[3])
+                    zoom = SMART_CROP_ZOOM
+                    pan_x, pan_y = compute_smart_crop_pan(
+                        (int(photo_size[0]), int(photo_size[1])),
+                        (int(box[2]), int(box[3])),
+                        faces,
+                        zoom=zoom,
+                    )
+            placements.append(
+                {
+                    "slot_index": slot_index,
+                    "photo_id": photo["id"],
+                    "photo_path": photo["path"],
+                    "box": [int(v) for v in box],
+                    "zoom": zoom,
+                    "pan_x": pan_x,
+                    "pan_y": pan_y,
+                    "rotation": 0.0,
+                }
+            )
+            used.add(photo_idx)
+            if len(used) >= len(normalized_photos):
+                # Photos exhausted: allow duplicates on next picks.
+                used.clear()
+>>>>>>> 2b0be6f (Part 3: Add smart face-aware cropping and align preview crop math)
 
         template_use_counts[template["path"]] = template_use_counts.get(template["path"], 0) + 1
         spreads.append({"template_path": template["path"], "placements": placements})

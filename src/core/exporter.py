@@ -70,6 +70,12 @@ def _apply_template(canvas, template_path: str | Path, Image) -> None:
         psd = PSDImage.open(tpl_path)
         composite = psd.composite()
         if composite is None:
+            # Some PSDs have no stored preview; force a full composite.
+            try:
+                composite = psd.composite(force=True)
+            except Exception:
+                composite = None
+        if composite is None:
             return
         overlay = composite.convert("RGBA").resize(
             (canvas.width, canvas.height), Image.Resampling.LANCZOS
@@ -85,6 +91,9 @@ def render_12x36_sheet(
 ) -> Path:
     Image, ImageOps = _load_pil()
     canvas = Image.new("RGB", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), (255, 255, 255))
+
+    # Template artwork is the base layer; photos are pasted on top of it.
+    _apply_template(canvas, template_path, Image)
 
     for item in photo_placements:
         photo_path = item.get("photo_path") or item.get("path")
@@ -105,8 +114,6 @@ def render_12x36_sheet(
             if fitted is not None:
                 photo, (px, py), _ = fitted
                 canvas.paste(photo, (px, py))
-
-    _apply_template(canvas, template_path, Image)
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -136,6 +143,8 @@ def export_project_sheets(
             progress_callback(index, total, str(out_path))
         Image, ImageOps = _load_pil()
         canvas = Image.new("RGB", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), (255, 255, 255))
+        # Template artwork is the base layer; photos are pasted on top of it.
+        _apply_template(canvas, template_path or "", Image)
         for item in placements:
             photo_path = item.get("photo_path") or item.get("path")
             box = item.get("box")
@@ -155,7 +164,6 @@ def export_project_sheets(
                 if fitted is not None:
                     photo, (px, py), _ = fitted
                     canvas.paste(photo, (px, py))
-        _apply_template(canvas, template_path or "", Image)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         q = max(70, min(100, int(quality or 95)))
         canvas.save(out_path, "JPEG", quality=q, dpi=(300, 300))

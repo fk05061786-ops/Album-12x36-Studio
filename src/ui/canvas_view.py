@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QAction, QBrush, QColor, QPen, QPixmap
+from PySide6.QtGui import QAction, QBrush, QColor, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsLineItem,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from src.core.exporter import SHEET_HEIGHT_PX, SHEET_WIDTH_PX
+from src.core.template_loader import template_preview
 
 # Safe margin: 0.25 inch inside trim at 300 DPI.
 SAFE_MARGIN_PX = 75
@@ -157,16 +158,27 @@ class CanvasView(QGraphicsView):
         self.fitInView(self.scene_rect(), Qt.AspectRatioMode.KeepAspectRatio)
 
     def set_template(self, image_path: str) -> None:
-        pixmap = QPixmap(image_path) if image_path else QPixmap()
+        preview_path = ""
+        if image_path:
+            try:
+                preview_path = template_preview(image_path)
+            except Exception:
+                # Never leave a stale template on screen when rendering fails.
+                preview_path = "" if Path(image_path).suffix.lower() == ".psd" else image_path
+
+        pixmap = QPixmap(preview_path) if preview_path else QPixmap()
         if pixmap.isNull():
             self._sheet_item.setPixmap(QPixmap())
+            self._sheet_item.setTransform(QTransform())
             return
-        self._sheet_item.setPixmap(
-            pixmap.scaled(
-                SHEET_WIDTH_PX,
-                SHEET_HEIGHT_PX,
-                Qt.AspectRatioMode.IgnoreAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
+
+        # QPixmap cannot load PSD; template_preview supplies a composited PNG instead.
+        # Map the preview onto the full sheet without allocating a 10800x3600 pixmap.
+        self._sheet_item.setPixmap(pixmap)
+        self._sheet_item.setTransform(
+            QTransform.fromScale(
+                SHEET_WIDTH_PX / max(1, pixmap.width()),
+                SHEET_HEIGHT_PX / max(1, pixmap.height()),
             )
         )
 

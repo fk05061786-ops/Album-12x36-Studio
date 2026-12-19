@@ -9,6 +9,7 @@ SUPPORTED_EXTENSIONS = {".png", ".psd"}
 TARGET_RATIO = 3.0  # 36x12
 RATIO_TOLERANCE = 0.12
 DEFAULT_THUMB_MAX_SIZE = (540, 180)
+DEFAULT_PREVIEW_MAX_SIZE = (2700, 900)
 
 
 def _is_12x36(width: int | None, height: int | None) -> bool:
@@ -75,6 +76,11 @@ def _render_thumbnail(path: Path):
         psd = PSDImage.open(str(path))
         image = psd.composite()
         if image is None:
+            try:
+                image = psd.composite(force=True)
+            except Exception:
+                image = None
+        if image is None:
             # Fallback for PSDs without a composite preview.
             image = Image.new("RGB", (max(1, int(psd.width)), max(1, int(psd.height))), (255, 255, 255))
         return image
@@ -103,6 +109,46 @@ def _resample_lanczos():
     from PIL import Image
 
     return getattr(getattr(Image, "Resampling", Image), "LANCZOS")
+
+
+def render_template_image(path: str | Path):
+    """Return an open PIL image of the template artwork (PSD composited, PNG loaded)."""
+    return _render_thumbnail(Path(path))
+
+
+def template_preview(
+    path: str | Path,
+    cache_dir: str | Path = "cache",
+    max_size: tuple[int, int] = DEFAULT_PREVIEW_MAX_SIZE,
+) -> str:
+    """Return a path to a displayable preview image of a template.
+
+    PNGs are returned unchanged. PSDs are composited, downscaled and cached as PNG
+    (alpha preserved) so the canvas can show the real PSD artwork instead of a blank
+    or generic layout. The cache key includes the file mtime/size, so edits refresh it.
+    """
+    src = Path(path)
+    if src.suffix.lower() != ".psd":
+        return str(src)
+
+    cache = Path(cache_dir)
+    stat = src.stat()
+    key = f"{src.resolve()}:{stat.st_mtime_ns}:{stat.st_size}:preview:{max_size[0]}x{max_size[1]}"
+    preview_path = cache / (hashlib.sha1(key.encode("utf-8")).hexdigest() + ".png")
+    if preview_path.exists():
+        return str(preview_path)
+
+    image = render_template_image(src)
+    try:
+        rgba = image.convert("RGBA")
+        rgba.thumbnail(max_size, _resample_lanczos())
+        cache.mkdir(parents=True, exist_ok=True)
+        rgba.save(preview_path, "PNG")
+    finally:
+        close = getattr(image, "close", None)
+        if callable(close):
+            close()
+    return str(preview_path)
 
 
 def _iter_template_files(root: Path, recursive: bool) -> list[Path]:
@@ -182,4 +228,4 @@ def scan_templates(
     return templates
 
 
-__all__ = ["scan_templates", "SUPPORTED_EXTENSIONS", "TARGET_RATIO"]
+__all__ = ["scan_templates", "template_preview", "render_template_image", "SUPPORTED_EXTENSIONS", "TARGET_RATIO"]

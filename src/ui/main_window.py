@@ -1,20 +1,30 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QAction, QIcon, QPixmap
+from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
     QFileDialog,
+    QGroupBox,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMainWindow,
     QMessageBox,
+    QProgressDialog,
     QPushButton,
     QSizePolicy,
+    QSpinBox,
     QSplitter,
     QToolBar,
     QVBoxLayout,
@@ -27,6 +37,8 @@ from src.core.photo_manager import scan_photos
 from src.core.slot_detector import detect_slots
 from src.core.template_loader import scan_templates
 from src.ui.canvas_view import CanvasView
+from src.ui.theme import apply_theme
+from src.utils.preferences import load_preferences, save_preferences
 from src.utils.project_io import (
     create_new_project,
     load_project,
@@ -36,114 +48,155 @@ from src.utils.project_io import (
 
 
 class MainWindow(QMainWindow):
-    """Three-pane dark studio workspace for assembling 12x36 album sheets."""
+    """Three-pane studio workspace for assembling 12x36 album sheets."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Album 12x36 Studio")
-        self.resize(1440, 820)
-        self.setStyleSheet(
-            """
-            QWidget { background: #202124; color: #e8eaed; }
-            QListWidget { background: #292a2d; border: 1px solid #3c4043; }
-            QPushButton { background: #3c4043; padding: 6px; border-radius: 4px; }
-            QToolBar { spacing: 6px; }
-            """
-        )
+        self.resize(1560, 900)
 
+        self.prefs = load_preferences()
         self.project = create_new_project()
         self.templates: list[dict] = []
         self.photos: list[dict] = []
         self.current_spread = 0
+        self.selected_slot = -1
 
         self._build_actions()
         self._build_ui()
+        self._apply_theme(self.prefs.get("theme_mode", "dark"))
         self._refresh_spread_strip()
         self._select_spread(0)
+        self._sync_inspector()
 
     # ---------- UI construction ----------
 
     def _build_actions(self) -> None:
-        actions = [
-            ("New Project", self.new_project),
-            ("Open Project", self.open_project),
-            ("Save Project", self.save_project),
-            ("Export Current Sheet", self.export_current_sheet),
-            ("Export All Sheets", self.export_all_sheets),
+        self.toolbar = QToolBar("Main", self)
+        self.toolbar.setMovable(False)
+        self.toolbar.setIconSize(QSize(16, 16))
+        self.toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.toolbar)
+
+        self.auto_build_btn = QPushButton("Auto-Build Album")
+        self.auto_build_btn.setObjectName("primaryButton")
+        self.auto_build_btn.clicked.connect(self.auto_build_album)
+        self.toolbar.addWidget(self.auto_build_btn)
+        self.toolbar.addSeparator()
+
+        file_actions = [
+            ("New Project", self.new_project, None),
+            ("Open Project", self.open_project, QKeySequence.StandardKey.Open),
+            ("Save Project", self.save_project, QKeySequence.StandardKey.Save),
+            ("Export Current", self.export_current_sheet, None),
+            ("Export All Sheets", self.export_all_sheets, QKeySequence("Ctrl+E")),
         ]
-        toolbar = QToolBar("Main", self)
-        toolbar.setMovable(False)
-        if toolbar.layout() is not None:
-            toolbar.layout().setSpacing(8)
-        toolbar.setIconSize(QSize(16, 16))
-        self.addToolBar(toolbar)
-
-        auto_btn = QPushButton("Auto-Build Album")
-        auto_btn.setObjectName("autoBuildButton")
-        auto_btn.setStyleSheet(
-            "QPushButton#autoBuildButton { background:#1a73e8; color:white; font-weight:bold;"
-            " padding:7px 14px; border-radius:4px; }"
-            "QPushButton#autoBuildButton:hover { background:#2b7de9; }"
-        )
-        auto_btn.clicked.connect(self.auto_build_album)
-        toolbar.addWidget(auto_btn)
-        toolbar.addSeparator()
-
-        for text, callback in actions:
+        self.menu_file = self.menuBar().addMenu("File")
+        self._action_auto_build = QAction("Auto-Build Album", self)
+        self._action_auto_build.setShortcut(QKeySequence("Ctrl+B"))
+        self._action_auto_build.triggered.connect(self.auto_build_album)
+        self.menu_file.addAction(self._action_auto_build)
+        self.menu_file.addSeparator()
+        for text, callback, shortcut in file_actions:
             action = QAction(text, self)
             action.triggered.connect(callback)
-            toolbar.addAction(action)
+            if shortcut:
+                action.setShortcut(shortcut)
+            self.toolbar.addAction(action)
+            self.menu_file.addAction(action)
 
-        menu = self.menuBar().addMenu("File")
-        auto_action = QAction("Auto-Build Album", self)
-        auto_action.triggered.connect(self.auto_build_album)
-        menu.addAction(auto_action)
-        menu.addSeparator()
-        for text, callback in actions:
-            action = QAction(text, self)
-            action.triggered.connect(callback)
-            menu.addAction(action)
+        self.menu_view = self.menuBar().addMenu("View")
+        theme_group = QActionGroup(self)
+        theme_group.setExclusive(True)
+        self.action_dark = QAction("Dark Studio Theme", self, checkable=True)
+        self.action_light = QAction("Light Proofing Theme", self, checkable=True)
+        self.action_dark.setChecked(self.prefs.get("theme_mode", "dark") == "dark")
+        self.action_light.setChecked(self.prefs.get("theme_mode", "dark") == "light")
+        self.action_dark.triggered.connect(lambda: self._apply_theme("dark"))
+        self.action_light.triggered.connect(lambda: self._apply_theme("light"))
+        for action in (self.action_dark, self.action_light):
+            theme_group.addAction(action)
+            self.menu_view.addAction(action)
+        self.menu_view.addSeparator()
+        self.action_guides = QAction("Show Center Crease + Safe Margins", self, checkable=True)
+        self.action_guides.setChecked(False)
+        self.action_guides.triggered.connect(self._toggle_guides)
+        self.menu_view.addAction(self.action_guides)
+
+        # Extra shortcuts.
+        self._action_clear_slot = QAction("Clear Slot", self)
+        self._action_clear_slot.setShortcut(QKeySequence(Qt.Key.Key_Delete))
+        self._action_clear_slot.triggered.connect(self.clear_selected_slot)
+        self.addAction(self._action_clear_slot)
 
     def _build_ui(self) -> None:
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
 
+        # Left: templates
         left = QWidget()
         left_layout = QVBoxLayout(left)
-        left_layout.setContentsMargins(6, 6, 6, 6)
+        left_layout.setContentsMargins(8, 8, 8, 8)
         left_layout.setSpacing(6)
+        left_layout.addLayout(self._folder_row("Template Folder", self.choose_template_folder))
+        left_layout.addWidget(QLabel("Templates (12x36)"))
+
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        self.template_search = QLineEdit()
+        self.template_search.setPlaceholderText("Search templates...")
+        self.template_search.textChanged.connect(self._refresh_template_list)
+        self.template_filter = QComboBox()
+        self.template_filter.addItems(["All", "PSD", "PNG"])
+        self.template_filter.currentTextChanged.connect(self._refresh_template_list)
+        filter_row.addWidget(self.template_search, 1)
+        filter_row.addWidget(self.template_filter)
+        left_layout.addLayout(filter_row)
+
         self.template_list = QListWidget()
         self.template_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.template_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.template_list.setIconSize(QSize(180, 60))
-        self.template_list.setGridSize(QSize(200, 96))
+        self.template_list.setGridSize(QSize(204, 102))
         self.template_list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.template_list.setMovement(QListWidget.Movement.Static)
         self.template_list.setSpacing(8)
         self.template_list.setWordWrap(True)
         self.template_list.itemClicked.connect(self._on_template_selected)
-        left_layout.addLayout(self._folder_row("Template Folder", self.choose_template_folder))
-        left_layout.addWidget(QLabel("Templates (12x36)"))
-        left_layout.addWidget(self.template_list)
+        left_layout.addWidget(self.template_list, 1)
 
+        # Center: canvas + spreads
         center = QWidget()
         center_layout = QVBoxLayout(center)
-        center_layout.setContentsMargins(6, 6, 6, 6)
+        center_layout.setContentsMargins(8, 8, 8, 8)
         center_layout.setSpacing(6)
         self.canvas = CanvasView()
         self.canvas.slot_selected.connect(self._on_slot_selected)
         self.canvas.photo_dropped.connect(self._on_photo_dropped)
-        zoom_row = QHBoxLayout()
-        zoom_row.setSpacing(6)
+        self.canvas.slot_context_action.connect(self._on_slot_context_action)
+
+        view_row = QHBoxLayout()
+        view_row.setSpacing(6)
         for text, callback in (
             ("Zoom In", self.canvas.zoom_in),
             ("Zoom Out", self.canvas.zoom_out),
             ("Fit", self.canvas.fit_canvas),
         ):
-            button = QPushButton(text)
-            button.clicked.connect(callback)
-            zoom_row.addWidget(button)
-        center_layout.addLayout(zoom_row)
-        center_layout.addWidget(self.canvas, stretch=1)
+            btn = QPushButton(text)
+            btn.clicked.connect(callback)
+            view_row.addWidget(btn)
+        self.guides_check = QCheckBox("Guides")
+        self.guides_check.toggled.connect(self._set_guides)
+        view_row.addWidget(self.guides_check)
+        view_row.addStretch(1)
+        view_row.addWidget(QLabel("JPG Quality"))
+        self.quality_spin = QSpinBox()
+        self.quality_spin.setRange(70, 100)
+        self.quality_spin.setValue(int(self.prefs.get("jpg_quality", 95)))
+        self.quality_spin.valueChanged.connect(self._on_quality_changed)
+        view_row.addWidget(self.quality_spin)
+        center_layout.addLayout(view_row)
+        center_layout.addWidget(self.canvas, 1)
+
         center_layout.addWidget(QLabel("Spreads"))
         self.spread_strip = QListWidget()
         self.spread_strip.setViewMode(QListWidget.ViewMode.IconMode)
@@ -167,30 +220,89 @@ class MainWindow(QMainWindow):
             ("Duplicate Sheet", self.duplicate_sheet),
             ("Delete Sheet", self.delete_sheet),
         ):
-            button = QPushButton(text)
-            button.clicked.connect(callback)
-            sheet_row.addWidget(button)
+            btn = QPushButton(text)
+            btn.clicked.connect(callback)
+            sheet_row.addWidget(btn)
         center_layout.addLayout(sheet_row)
 
+        # Right: photos + inspector
         right = QWidget()
         right_layout = QVBoxLayout(right)
-        right_layout.setContentsMargins(6, 6, 6, 6)
+        right_layout.setContentsMargins(8, 8, 8, 8)
         right_layout.setSpacing(6)
+        right_layout.addLayout(self._folder_row("Client Photo Folder", self.choose_photo_folder))
+        photo_head = QHBoxLayout()
+        photo_head.addWidget(QLabel("Photos"))
+        photo_head.addStretch(1)
+        self.hide_used_check = QCheckBox("Hide Used")
+        self.hide_used_check.toggled.connect(self._refresh_photo_list)
+        photo_head.addWidget(self.hide_used_check)
+        right_layout.addLayout(photo_head)
+
         self.photo_list = QListWidget()
         self.photo_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.photo_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.photo_list.setIconSize(QSize(120, 120))
-        self.photo_list.setGridSize(QSize(140, 150))
+        self.photo_list.setGridSize(QSize(148, 156))
         self.photo_list.setResizeMode(QListWidget.ResizeMode.Adjust)
         self.photo_list.setMovement(QListWidget.Movement.Static)
         self.photo_list.setSpacing(8)
         self.photo_list.setWordWrap(True)
         self.photo_list.itemClicked.connect(self._on_photo_selected)
-        right_layout.addLayout(self._folder_row("Client Photo Folder", self.choose_photo_folder))
-        right_layout.addWidget(QLabel("Photos"))
-        right_layout.addWidget(self.photo_list)
+        right_layout.addWidget(self.photo_list, 1)
 
-        for pane, stretch in ((left, 1), (center, 4), (right, 1)):
+        inspector = QGroupBox("Slot Inspector")
+        insp = QGridLayout(inspector)
+        insp.setHorizontalSpacing(6)
+        insp.setVerticalSpacing(6)
+        self.slot_label = QLabel("No slot selected")
+        self.slot_label.setObjectName("mutedLabel")
+        insp.addWidget(self.slot_label, 0, 0, 1, 4)
+
+        insp.addWidget(QLabel("Zoom"), 1, 0)
+        self.zoom_spin = QDoubleSpinBox()
+        self.zoom_spin.setRange(1.0, 3.0)
+        self.zoom_spin.setSingleStep(0.05)
+        self.zoom_spin.setValue(1.0)
+        self.zoom_spin.valueChanged.connect(self._apply_inspector_changes)
+        insp.addWidget(self.zoom_spin, 1, 1)
+
+        insp.addWidget(QLabel("Rotate"), 1, 2)
+        self.rotate_spin = QSpinBox()
+        self.rotate_spin.setRange(-180, 180)
+        self.rotate_spin.setSingleStep(90)
+        self.rotate_spin.setValue(0)
+        self.rotate_spin.valueChanged.connect(self._apply_inspector_changes)
+        insp.addWidget(self.rotate_spin, 1, 3)
+
+        insp.addWidget(QLabel("Pan X"), 2, 0)
+        self.pan_x_spin = QSpinBox()
+        self.pan_x_spin.setRange(0, 10000)
+        self.pan_x_spin.setSingleStep(10)
+        self.pan_x_spin.valueChanged.connect(self._apply_inspector_changes)
+        insp.addWidget(self.pan_x_spin, 2, 1)
+
+        insp.addWidget(QLabel("Pan Y"), 2, 2)
+        self.pan_y_spin = QSpinBox()
+        self.pan_y_spin.setRange(0, 10000)
+        self.pan_y_spin.setSingleStep(10)
+        self.pan_y_spin.valueChanged.connect(self._apply_inspector_changes)
+        insp.addWidget(self.pan_y_spin, 2, 3)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(6)
+        self.rotate90_btn = QPushButton("Rotate 90°")
+        self.rotate90_btn.clicked.connect(self.rotate_selected_slot)
+        self.reset_btn = QPushButton("Reset Fit")
+        self.reset_btn.clicked.connect(self.reset_selected_slot)
+        self.clear_btn = QPushButton("Clear Slot")
+        self.clear_btn.clicked.connect(self.clear_selected_slot)
+        for b in (self.rotate90_btn, self.reset_btn, self.clear_btn):
+            btn_row.addWidget(b)
+        insp.addLayout(btn_row, 3, 0, 1, 4)
+        right_layout.addWidget(inspector)
+
+        for pane, stretch in ((left, 2), (center, 5), (right, 2)):
             splitter.addWidget(pane)
             splitter.setStretchFactor(splitter.indexOf(pane), stretch)
         self.setCentralWidget(splitter)
@@ -204,223 +316,530 @@ class MainWindow(QMainWindow):
         row.addWidget(button)
         return row
 
+    # ---------- Theme / prefs ----------
+
+    def _apply_theme(self, mode: str) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            mode = apply_theme(app, mode)
+        self.prefs["theme_mode"] = mode
+        self.action_dark.setChecked(mode == "dark")
+        self.action_light.setChecked(mode == "light")
+        save_preferences(self.prefs)
+
+    def _toggle_guides(self, checked: bool) -> None:
+        self.guides_check.setChecked(checked)
+
+    def _set_guides(self, checked: bool) -> None:
+        self.action_guides.blockSignals(True)
+        self.action_guides.setChecked(checked)
+        self.action_guides.blockSignals(False)
+        self.canvas.set_guides_visible(checked)
+
+    def _on_quality_changed(self, value: int) -> None:
+        self.prefs["jpg_quality"] = int(value)
+        save_preferences(self.prefs)
+
     # ---------- Project state ----------
 
-    def new_project(self) -> None:
-        self.project = create_new_project()
-        self.current_spread = 0
-        self._refresh_spread_strip()
-        self._select_spread(0)
-
-    def open_project(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(self, "Open Project", "", "Album Project (*.json)")
-        if not path:
-            return
-        try:
-            self.project = load_project(path)
-        except Exception as exc:
-            QMessageBox.warning(self, "Open Project", f"Could not open project:\n{exc}")
-            return
-        missing = validate_missing_paths(self.project)
-        if missing:
-            QMessageBox.information(
-                self, "Missing Files", f"{len(missing)} referenced file(s) are missing."
-            )
-        self.current_spread = 0
-        self._refresh_spread_strip()
-        self._select_spread(0)
-
-    def save_project(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "Save Project", "album.json", "Album Project (*.json)")
-        if not path:
-            return
-        try:
-            save_project(self.project, path)
-        except Exception as exc:
-            QMessageBox.warning(self, "Save Project", f"Could not save project:\n{exc}")
-
-    def _current_spread(self) -> dict:
+    def _ensure_spread(self) -> dict:
         spreads = self.project.setdefault("spreads", [])
         if not spreads:
             spreads.append({"template_path": "", "placements": []})
-        if not 0 <= self.current_spread < len(spreads):
             self.current_spread = 0
+        if self.current_spread >= len(spreads):
+            self.current_spread = max(0, len(spreads) - 1)
         return spreads[self.current_spread]
+
+    def _sync_spread_template(self, template_path: str) -> None:
+        spread = self._ensure_spread()
+        spread["template_path"] = template_path or ""
+        self.project["spreads"][self.current_spread] = spread
+
+    def _sync_spread_placements(self, placements: list[dict]) -> None:
+        spread = self._ensure_spread()
+        spread["placements"] = list(placements)
+        self.project["spreads"][self.current_spread] = spread
+
+    # ---------- Template / photo loading ----------
+
+    def choose_template_folder(self) -> None:
+        start = self.prefs.get("last_template_dir") or ""
+        path = QFileDialog.getExistingDirectory(self, "Select Template Folder", start)
+        if path:
+            self.prefs["last_template_dir"] = path
+            save_preferences(self.prefs)
+            self.load_templates(path)
+
+    def load_templates(self, folder: str) -> None:
+        self.templates = scan_templates(folder, recursive=True)
+        self._refresh_template_list()
+        bad = [t for t in self.templates if t.get("error")]
+        msg = f"Loaded {len(self.templates)} templates"
+        if bad:
+            msg += f" ({len(bad)} with warnings)"
+        self.statusBar().showMessage(msg, 5000)
+
+    def _filtered_templates(self) -> list[dict]:
+        query = (self.template_search.text() or "").strip().lower()
+        mode = (self.template_filter.currentText() or "All").upper()
+        out = []
+        for item in self.templates:
+            name = str(item.get("name") or Path(str(item.get("path") or "")).name)
+            ext = Path(name).suffix.lower()
+            if mode == "PSD" and ext != ".psd":
+                continue
+            if mode == "PNG" and ext != ".png":
+                continue
+            if query and query not in name.lower():
+                continue
+            out.append(item)
+        return out
+
+    def _refresh_template_list(self) -> None:
+        self.template_list.clear()
+        for item in self._filtered_templates():
+            path = str(item.get("path") or "")
+            name = str(item.get("name") or Path(path).name)
+            thumb = str(item.get("thumb_path") or "")
+            icon = QIcon(thumb) if thumb and Path(thumb).exists() else QIcon()
+            list_item = QListWidgetItem(icon, name)
+            list_item.setData(Qt.ItemDataRole.UserRole, item)
+            err = str(item.get("error") or "").strip()
+            if err:
+                list_item.setText(f"⚠ {name}")
+                list_item.setToolTip(f"{name}\nWarning: {err}")
+            else:
+                list_item.setToolTip(path)
+            self.template_list.addItem(list_item)
+
+    def _on_template_selected(self, item: QListWidgetItem) -> None:
+        data = item.data(Qt.ItemDataRole.UserRole) or {}
+        path = str(data.get("path") or "")
+        if not path:
+            return
+        self._sync_spread_template(path)
+        self.canvas.set_template(path)
+        slots = detect_slots(path, expected_count=4)
+        self.canvas.set_slots(slots)
+        # keep existing placements where possible (same slot count); trim extras
+        spread = self._ensure_spread()
+        placements = [p for p in (spread.get("placements") or []) if isinstance(p, dict) and int(p.get("slot_index", -1)) < len(slots)]
+        self._sync_spread_placements(placements)
+        self._refresh_spread_strip()
+        self._restore_canvas_placements()
+        self.selected_slot = -1
+        self.canvas.select_slot(-1)
+        self._sync_inspector()
+        self.statusBar().showMessage(f"Template loaded: {Path(path).name} ({len(slots)} slots)", 4000)
+
+    def choose_photo_folder(self) -> None:
+        start = self.prefs.get("last_photo_dir") or ""
+        path = QFileDialog.getExistingDirectory(self, "Select Photo Folder", start)
+        if path:
+            self.prefs["last_photo_dir"] = path
+            save_preferences(self.prefs)
+            self.load_photos(path)
+
+    def load_photos(self, folder: str) -> None:
+        self.photos = scan_photos(folder)
+        self._refresh_photo_list()
+        self.statusBar().showMessage(f"Loaded {len(self.photos)} photos", 5000)
+
+    def _used_photo_paths(self) -> set[str]:
+        used: set[str] = set()
+        for spread in self.project.get("spreads", []) or []:
+            if not isinstance(spread, dict):
+                continue
+            for p in spread.get("placements", []) or []:
+                if isinstance(p, dict):
+                    path = str(p.get("photo_path") or p.get("path") or "")
+                    if path:
+                        used.add(str(Path(path)))
+        return used
+
+    def _refresh_photo_list(self) -> None:
+        self.photo_list.clear()
+        used = self._used_photo_paths()
+        hide_used = self.hide_used_check.isChecked()
+        for item in self.photos:
+            path = str(item.get("path") or "")
+            name = str(item.get("name") or Path(path).name)
+            norm = str(Path(path))
+            is_used = norm in used
+            if hide_used and is_used:
+                continue
+            thumb = str(item.get("thumb_path") or "")
+            icon = QIcon(thumb) if thumb and Path(thumb).exists() else QIcon()
+            label = f"✓ {name}" if is_used else name
+            list_item = QListWidgetItem(icon, label)
+            list_item.setData(Qt.ItemDataRole.UserRole, item)
+            tip = path + ("\nStatus: used in project" if is_used else "")
+            list_item.setToolTip(tip)
+            if is_used:
+                list_item.setForeground(Qt.GlobalColor.gray)
+            self.photo_list.addItem(list_item)
+
+    # ---------- Spreads ----------
 
     def _refresh_spread_strip(self) -> None:
         self.spread_strip.blockSignals(True)
         self.spread_strip.clear()
         spreads = self.project.get("spreads", []) or []
         for index, spread in enumerate(spreads, start=1):
-            label = f"Sheet {index:02d}"
-            item = QListWidgetItem(label)
-            template_path = str((spread or {}).get("template_path", "") or "")
-            if template_path:
-                pix = QPixmap(template_path)
-                if not pix.isNull():
-                    item.setIcon(QIcon(pix.scaled(132, 44, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
-            item.setToolTip(template_path or label)
+            template_path = str((spread or {}).get("template_path") or "")
+            name = Path(template_path).name if template_path else "Empty"
+            icon = QIcon(template_path) if template_path and Path(template_path).exists() else QIcon()
+            item = QListWidgetItem(icon, f"Sheet {index}\n{name}")
+            item.setToolTip(template_path or "No template")
             self.spread_strip.addItem(item)
         self.spread_strip.setCurrentRow(min(self.current_spread, max(0, len(spreads) - 1)))
         self.spread_strip.blockSignals(False)
 
-    def _select_spread(self, row: int) -> None:
+    def _select_spread(self, index: int) -> None:
         spreads = self.project.get("spreads", []) or []
-        if row < 0 or row >= len(spreads):
+        if index < 0 or index >= len(spreads):
             return
-        self.current_spread = row
-        spread = self._current_spread()
-        placements = spread.get("placements", []) or []
-        template_path = str(spread.get("template_path", "") or "")
-        expected = len(placements) if placements else 4
-        boxes = detect_slots(template_path, expected_count=max(1, expected))
-        self.canvas.set_slots(boxes)
+        self.current_spread = index
+        spread = spreads[index] or {}
+        template_path = str(spread.get("template_path") or "")
         if template_path:
             self.canvas.set_template(template_path)
-        for placement in placements:
-            slot = placement.get("slot_index")
-            if slot is None:
+            slots = detect_slots(template_path, expected_count=4)
+            self.canvas.set_slots(slots)
+        else:
+            self.canvas.set_template("")
+            self.canvas.set_slots([])
+        self._restore_canvas_placements()
+        self.selected_slot = -1
+        self.canvas.select_slot(-1)
+        self._sync_inspector()
+
+    def _restore_canvas_placements(self) -> None:
+        spread = self._ensure_spread()
+        for placement in spread.get("placements", []) or []:
+            if not isinstance(placement, dict):
                 continue
-            photo_path = placement.get("photo_path")
-            if photo_path:
-                self.canvas.set_photo_in_slot(int(slot), str(photo_path))
-        self.canvas.fit_canvas()
+            slot_index = int(placement.get("slot_index", -1))
+            photo_path = str(placement.get("photo_path") or placement.get("path") or "")
+            if slot_index >= 0 and photo_path and Path(photo_path).exists():
+                self.canvas.set_photo_in_slot(slot_index, photo_path, placement)
 
     def add_sheet(self) -> None:
         self.project.setdefault("spreads", []).append({"template_path": "", "placements": []})
+        self.current_spread = len(self.project["spreads"]) - 1
         self._refresh_spread_strip()
-        self._select_spread(len(self.project["spreads"]) - 1)
+        self._select_spread(self.current_spread)
+        self.statusBar().showMessage("Sheet added", 2000)
 
     def duplicate_sheet(self) -> None:
-        import json
-
-        spread = self._current_spread()
-        self.project.setdefault("spreads", []).append(json.loads(json.dumps(spread)))
+        spread = dict(self._ensure_spread())
+        spread["placements"] = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict)]
+        spreads = self.project.setdefault("spreads", [])
+        spreads.insert(self.current_spread + 1, json.loads(json.dumps(spread)))
+        self.current_spread += 1
         self._refresh_spread_strip()
-        self._select_spread(len(self.project["spreads"]) - 1)
+        self._select_spread(self.current_spread)
+        self.statusBar().showMessage("Sheet duplicated", 2000)
 
     def delete_sheet(self) -> None:
-        if len(self.project.get("spreads", [])) <= 1:
-            QMessageBox.information(self, "Delete Sheet", "A project needs at least one sheet.")
+        spreads = self.project.setdefault("spreads", [])
+        if len(spreads) <= 1:
+            self.statusBar().showMessage("At least one sheet is required", 3000)
             return
-        del self.project["spreads"][self.current_spread]
+        del spreads[self.current_spread]
         self.current_spread = max(0, self.current_spread - 1)
         self._refresh_spread_strip()
         self._select_spread(self.current_spread)
+        self.statusBar().showMessage("Sheet deleted", 2000)
 
-    # ---------- Templates and photos ----------
-
-    def choose_template_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Template Folder")
-        if not folder:
-            return
-        try:
-            self.templates = scan_templates(folder)
-        except Exception as exc:
-            QMessageBox.warning(self, "Templates", f"Could not scan templates:\n{exc}")
-            return
-        self.template_list.clear()
-        for template in self.templates:
-            label = template.get("name", "Template")
-            item = QListWidgetItem(label)
-            thumb = template.get("thumbnail")
-            icon_source = thumb or template.get("path")
-            if icon_source:
-                pix = QPixmap(str(icon_source))
-                if not pix.isNull():
-                    item.setIcon(QIcon(pix.scaled(180, 60, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)))
-            item.setToolTip(str(template.get("path", label)))
-            self.template_list.addItem(item)
-        load_errors = [t for t in self.templates if t.get("error")]
-        if load_errors:
-            self.statusBar().showMessage(f"Loaded {len(self.templates)} template(s); {len(load_errors)} had read warnings.")
-        else:
-            self.statusBar().showMessage(f"Loaded {len(self.templates)} template(s).")
-
-    def choose_photo_folder(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Client Photo Folder")
-        if not folder:
-            return
-        try:
-            self.photos = scan_photos(folder, recursive=True)
-        except Exception as exc:
-            QMessageBox.warning(self, "Photos", f"Could not scan photos:\n{exc}")
-            return
-        self.photo_list.clear()
-        for photo in self.photos:
-            label = photo.get("name", "Photo")
-            item = QListWidgetItem(label)
-            thumb = photo.get("thumbnail") or photo.get("path")
-            if thumb:
-                pix = QPixmap(str(thumb))
-                if not pix.isNull():
-                    item.setIcon(QIcon(pix.scaled(120, 120, Qt.AspectRatioMode.KeepAspectRatioByExpanding, Qt.TransformationMode.SmoothTransformation)))
-            item.setToolTip(str(photo.get("path", label)))
-            self.photo_list.addItem(item)
-        self.statusBar().showMessage(f"Loaded {len(self.photos)} photo(s).")
-
-    def _on_template_selected(self, item: QListWidgetItem) -> None:
-        index = self.template_list.row(item)
-        if not 0 <= index < len(self.templates):
-            return
-        template = self.templates[index]
-        spread = self._current_spread()
-        spread["template_path"] = template["path"]
-        # Preserve existing placements if possible but refresh boxes for the new template.
-        existing = {int(p.get("slot_index", i)): p for i, p in enumerate(spread.get("placements", []) or []) if isinstance(p, dict)}
-        boxes = detect_slots(template["path"], expected_count=max(1, len(existing) or 4))
-        self.canvas.set_slots(boxes)
-        self.canvas.set_template(template["path"])
-        refreshed: list[dict] = []
-        for i, box in enumerate(boxes):
-            placement = dict(existing.get(i, {}))
-            if not placement:
-                continue
-            placement["slot_index"] = i
-            placement["box"] = [int(v) for v in box]
-            refreshed.append(placement)
-            if placement.get("photo_path"):
-                self.canvas.set_photo_in_slot(i, str(placement["photo_path"]))
-        spread["placements"] = refreshed
-        self._refresh_spread_strip()
-        self.canvas.fit_canvas()
+    # ---------- Canvas interactions ----------
 
     def _on_slot_selected(self, slot_index: int) -> None:
-        self.statusBar().showMessage(f"Slot {slot_index + 1} selected")
+        self.selected_slot = slot_index
+        self._sync_inspector()
+        self.statusBar().showMessage(f"Slot {slot_index + 1} selected", 1500)
+
+    def _on_photo_dropped(self, slot_index: int, photo_path: str) -> None:
+        if not photo_path:
+            return
+        self.selected_slot = slot_index
+        self.canvas.select_slot(slot_index)
+        self._assign_photo_to_slot(slot_index, photo_path, keep_existing_adjustments=False)
 
     def _on_photo_selected(self, item: QListWidgetItem) -> None:
-        index = self.photo_list.row(item)
-        if 0 <= index < len(self.photos):
-            self.statusBar().showMessage(self.photos[index]["path"])
-
-    def _on_photo_dropped(self, slot_index: int, image_path: str) -> None:
-        if not image_path:
+        data = item.data(Qt.ItemDataRole.UserRole) or {}
+        photo_path = str(data.get("path") or "")
+        if not photo_path:
             return
-        self.canvas.set_photo_in_slot(slot_index, image_path)
-        matching = next((p for p in self.photos if p["path"] == image_path), None)
+        slot = self.selected_slot if self.selected_slot >= 0 else 0
+        if slot >= self.canvas.slot_count():
+            self.statusBar().showMessage("No slot available for this sheet", 3000)
+            return
+        self.selected_slot = slot
+        self.canvas.select_slot(slot)
+        self._assign_photo_to_slot(slot, photo_path, keep_existing_adjustments=False)
+
+    def _assign_photo_to_slot(self, slot_index: int, photo_path: str, keep_existing_adjustments: bool) -> None:
+        spread = self._ensure_spread()
+        placements = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict)]
+        existing = next((p for p in placements if int(p.get("slot_index", -1)) == slot_index), None)
+        zoom = float(existing.get("zoom", 1.0)) if existing and keep_existing_adjustments else 1.0
+        pan_x = float(existing.get("pan_x", 0.0)) if existing and keep_existing_adjustments else 0.0
+        pan_y = float(existing.get("pan_y", 0.0)) if existing and keep_existing_adjustments else 0.0
+        rotation = float(existing.get("rotation", 0.0)) if existing and keep_existing_adjustments else 0.0
         placement = {
-            "photo_id": matching["id"] if matching else Path(image_path).stem,
-            "photo_path": image_path,
-            "box": self._slot_box(slot_index),
-            "zoom": 1.0,
-            "pan_x": 0.0,
-            "pan_y": 0.0,
-            "rotation": 0.0,
             "slot_index": slot_index,
+            "photo_id": Path(photo_path).stem,
+            "photo_path": photo_path,
+            "box": self._slot_box(slot_index),
+            "zoom": zoom,
+            "pan_x": pan_x,
+            "pan_y": pan_y,
+            "rotation": rotation,
         }
-        placements = self._current_spread().setdefault("placements", [])
-        for existing in placements:
-            if int(existing.get("slot_index", -1)) == slot_index:
-                existing.update(placement)
-                return
-        placements.append(placement)
+        kept = [p for p in placements if int(p.get("slot_index", -1)) != slot_index]
+        kept.append(placement)
+        kept.sort(key=lambda p: int(p.get("slot_index", 0)))
+        self._sync_spread_placements(kept)
+        self.canvas.set_photo_in_slot(slot_index, photo_path, placement)
+        self._refresh_photo_list()
+        self._sync_inspector()
+        self.statusBar().showMessage(f"Placed {Path(photo_path).name} in slot {slot_index + 1}", 2500)
 
     def _slot_box(self, slot_index: int) -> list[int]:
-        spread = self._current_spread()
-        slots = detect_slots(spread.get("template_path", ""), expected_count=max(1, len(spread.get("placements", []) or []) or 4))
+        # Canvas slots are authoritative.
+        slots = getattr(self.canvas, "_slots", [])
         if 0 <= slot_index < len(slots):
-            return [int(v) for v in slots[slot_index]]
-        return [0, 0, 10800, 3600]
+            r = slots[slot_index].rect()
+            return [int(r.x()), int(r.y()), int(r.width()), int(r.height())]
+        return [0, 0, 0, 0]
+
+    # ---------- Inspector ----------
+
+    def _current_placement(self) -> dict | None:
+        spread = self._ensure_spread()
+        for p in spread.get("placements", []) or []:
+            if isinstance(p, dict) and int(p.get("slot_index", -1)) == self.selected_slot:
+                return dict(p)
+        return None
+
+    def _sync_inspector(self) -> None:
+        p = self._current_placement()
+        has_slot = 0 <= self.selected_slot < self.canvas.slot_count()
+        has_photo = p is not None and bool(p.get("photo_path"))
+        self.slot_label.setText(
+            f"Slot {self.selected_slot + 1} selected" if has_slot else "No slot selected"
+        )
+        for w in (self.zoom_spin, self.pan_x_spin, self.pan_y_spin, self.rotate_spin, self.rotate90_btn, self.reset_btn, self.clear_btn):
+            w.setEnabled(has_photo)
+
+        # block signals while populating
+        widgets = (self.zoom_spin, self.pan_x_spin, self.pan_y_spin, self.rotate_spin)
+        for w in widgets:
+            w.blockSignals(True)
+        self.zoom_spin.setValue(float((p or {}).get("zoom", 1.0) or 1.0))
+        self.pan_x_spin.setValue(int(float((p or {}).get("pan_x", 0.0) or 0.0)))
+        self.pan_y_spin.setValue(int(float((p or {}).get("pan_y", 0.0) or 0.0)))
+        self.rotate_spin.setValue(int(float((p or {}).get("rotation", 0.0) or 0.0)))
+        for w in widgets:
+            w.blockSignals(False)
+
+    def _apply_inspector_changes(self) -> None:
+        if self.selected_slot < 0:
+            return
+        spread = self._ensure_spread()
+        placements = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict)]
+        for p in placements:
+            if int(p.get("slot_index", -1)) == self.selected_slot:
+                p["zoom"] = float(self.zoom_spin.value())
+                p["pan_x"] = float(self.pan_x_spin.value())
+                p["pan_y"] = float(self.pan_y_spin.value())
+                p["rotation"] = float(self.rotate_spin.value())
+                p["box"] = self._slot_box(self.selected_slot)
+                self._sync_spread_placements(placements)
+                self.canvas.refresh_slot_from_placement(self.selected_slot, p)
+                break
+
+    def _on_slot_context_action(self, slot_index: int, action_name: str) -> None:
+        self.selected_slot = slot_index
+        self.canvas.select_slot(slot_index)
+        if action_name == "reset":
+            self.reset_selected_slot()
+        elif action_name == "rotate":
+            self.rotate_selected_slot()
+        elif action_name == "clear":
+            self.clear_selected_slot()
+
+    def reset_selected_slot(self) -> None:
+        if self.selected_slot < 0:
+            return
+        spread = self._ensure_spread()
+        placements = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict)]
+        for p in placements:
+            if int(p.get("slot_index", -1)) == self.selected_slot:
+                p["zoom"] = 1.0
+                p["pan_x"] = 0.0
+                p["pan_y"] = 0.0
+                p["rotation"] = 0.0
+                p["box"] = self._slot_box(self.selected_slot)
+                self._sync_spread_placements(placements)
+                self.canvas.refresh_slot_from_placement(self.selected_slot, p)
+                self._sync_inspector()
+                self.statusBar().showMessage("Slot reset to fit", 2000)
+                return
+
+    def rotate_selected_slot(self) -> None:
+        if self.selected_slot < 0:
+            return
+        current = int(self.rotate_spin.value()) if self.rotate_spin.isEnabled() else 0
+        self.rotate_spin.setEnabled(True)
+        self.rotate_spin.setValue((current + 90) % 360)
+        if self.rotate_spin.value() > 180:
+            self.rotate_spin.setValue(self.rotate_spin.value() - 360)
+        self._apply_inspector_changes()
+        self.statusBar().showMessage("Slot rotated 90°", 1500)
+
+    def clear_selected_slot(self) -> None:
+        if self.selected_slot < 0:
+            return
+        spread = self._ensure_spread()
+        placements = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict) and int(p.get("slot_index", -1)) != self.selected_slot]
+        self._sync_spread_placements(placements)
+        self.canvas.clear_slot_photo(self.selected_slot)
+        self._refresh_photo_list()
+        self._sync_inspector()
+        self.statusBar().showMessage("Slot cleared", 2000)
+
+    # ---------- Project actions ----------
+
+    def new_project(self) -> None:
+        self.project = create_new_project()
+        self.current_spread = 0
+        self.selected_slot = -1
+        self._refresh_spread_strip()
+        self._select_spread(0)
+        self._refresh_photo_list()
+        self._sync_inspector()
+        self.statusBar().showMessage("New project created", 3000)
+
+    def open_project(self) -> None:
+        start = self.prefs.get("last_export_dir") or ""
+        path, _ = QFileDialog.getOpenFileName(self, "Open Project", start, "Album Project (*.json)")
+        if not path:
+            return
+        try:
+            self.project = load_project(path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Open Project Failed", str(exc))
+            return
+        self.current_spread = 0
+        missing = validate_missing_paths(self.project)
+        self._refresh_spread_strip()
+        self._select_spread(0)
+        self._refresh_photo_list()
+        self._sync_inspector()
+        if missing:
+            QMessageBox.warning(
+                self,
+                "Missing Files",
+                "Some referenced files are missing:\n" + "\n".join(missing[:15]),
+            )
+        self.statusBar().showMessage(f"Opened {Path(path).name}", 4000)
+
+    def save_project(self) -> None:
+        start = str(self.project.get("project_path") or self.prefs.get("last_export_dir") or "album_project.json")
+        path, _ = QFileDialog.getSaveFileName(self, "Save Project", start, "Album Project (*.json)")
+        if not path:
+            return
+        try:
+            save_project(self.project, path)
+        except Exception as exc:
+            QMessageBox.critical(self, "Save Project Failed", str(exc))
+            return
+        self.project["project_path"] = path
+        self.statusBar().showMessage(f"Saved {Path(path).name}", 4000)
+
+    # ---------- Export / build ----------
+
+    def export_current_sheet(self) -> None:
+        spread = self._ensure_spread()
+        template_path = str(spread.get("template_path") or "")
+        if not template_path:
+            QMessageBox.information(self, "Export", "Select a template before exporting.")
+            return
+        start = self.prefs.get("last_export_dir") or ""
+        path, _ = QFileDialog.getSaveFileName(self, "Export Current Sheet", start or "sheet.jpg", "JPEG (*.jpg *.jpeg)")
+        if not path:
+            return
+        try:
+            result = render_12x36_sheet(
+                template_path,
+                spread.get("placements", []) or [],
+                path,
+                quality=int(self.prefs.get("jpg_quality", 95)),
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Failed", str(exc))
+            return
+        self.prefs["last_export_dir"] = str(Path(path).parent)
+        save_preferences(self.prefs)
+        self.statusBar().showMessage(f"Exported {result}", 5000)
+        self._offer_open_folder(Path(path).parent)
+
+    def export_all_sheets(self) -> None:
+        start = self.prefs.get("last_export_dir") or ""
+        folder = QFileDialog.getExistingDirectory(self, "Export All Sheets", start)
+        if not folder:
+            return
+        spreads = [s for s in (self.project.get("spreads", []) or []) if isinstance(s, dict)]
+        if not spreads:
+            QMessageBox.information(self, "Export All Sheets", "No sheets to export.")
+            return
+        progress = QProgressDialog("Exporting sheets...", "Cancel", 0, len(spreads), self)
+        progress.setWindowTitle("Export All Sheets")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+
+        def on_progress(current: int, total: int, out_path: str) -> None:
+            progress.setMaximum(total)
+            progress.setLabelText(f"Exporting {current}/{total}\n{Path(out_path).name}")
+            progress.setValue(current - 1)
+            QApplication.processEvents()
+            if progress.wasCanceled():
+                raise RuntimeError("Export cancelled by user")
+
+        try:
+            outputs = export_project_sheets(
+                self.project,
+                folder,
+                progress_callback=on_progress,
+                quality=int(self.prefs.get("jpg_quality", 95)),
+            )
+            progress.setValue(len(spreads))
+        except Exception as exc:
+            progress.close()
+            if str(exc) == "Export cancelled by user":
+                self.statusBar().showMessage("Export cancelled", 4000)
+                return
+            QMessageBox.critical(self, "Export Failed", str(exc))
+            return
+
+        self.prefs["last_export_dir"] = folder
+        save_preferences(self.prefs)
+        self.statusBar().showMessage(f"Exported {len(outputs)} sheets to {folder}", 5000)
+        self._offer_open_folder(Path(folder))
+
+    def _offer_open_folder(self, folder: Path) -> None:
+        box = QMessageBox(self)
+        box.setWindowTitle("Export Complete")
+        box.setText(f"Files saved to:\n{folder}")
+        open_btn = box.addButton("Open Folder", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Close", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() == open_btn:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder)))
 
     def auto_build_album(self) -> None:
         if not self.templates:
@@ -429,52 +848,26 @@ class MainWindow(QMainWindow):
         if not self.photos:
             QMessageBox.information(self, "Auto-Build Album", "Load a client photo folder first.")
             return
+
+        def _slot_detector(path: str) -> list[list[int]]:
+            try:
+                return detect_slots(path, expected_count=4)
+            except Exception:
+                return detect_slots("", expected_count=4)
+
         try:
-            spreads = build_album_spreads(
-                templates=self.templates,
-                photos=self.photos,
-                slot_detector_fn=lambda template_path: detect_slots(template_path, expected_count=4),
-                spread_count=len(self.templates),
-            )
+            spreads = build_album_spreads(self.templates, self.photos, slot_detector_fn=_slot_detector, spread_count=len(self.templates))
         except Exception as exc:
-            QMessageBox.warning(self, "Auto-Build Album", f"Could not auto-build album:\n{exc}")
+            QMessageBox.critical(self, "Auto-Build Failed", str(exc))
             return
 
-        if not spreads:
-            QMessageBox.information(self, "Auto-Build Album", "No spreads were built.")
-            return
-
-        self.project.setdefault("sheet_size", create_new_project().get("sheet_size", {}))
+        self.project.setdefault("spreads", [])
         self.project["spreads"] = spreads
         self.current_spread = 0
         self._refresh_spread_strip()
         self._select_spread(0)
-        self.statusBar().showMessage(
-            f"Auto-built {len(spreads)} spread(s) from {len(self.templates)} template(s) and {len(self.photos)} photo(s)."
-        )
-
-    # ---------- Export ----------
-
-    def export_current_sheet(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "Export Sheet", "sheet_01.jpg", "JPEG (*.jpg *.jpeg)")
-        if not path:
-            return
-        spread = self._current_spread()
-        try:
-            render_12x36_sheet(spread.get("template_path", ""), spread.get("placements", []), path)
-        except Exception as exc:
-            QMessageBox.warning(self, "Export", f"Could not export sheet:\n{exc}")
-
-    def export_all_sheets(self) -> None:
-        folder = QFileDialog.getExistingDirectory(self, "Export Folder")
-        if not folder:
-            return
-        try:
-            files = export_project_sheets(self.project, folder)
-        except Exception as exc:
-            QMessageBox.warning(self, "Export", f"Could not export sheets:\n{exc}")
-            return
-        QMessageBox.information(self, "Export", f"Exported {len(files)} sheet(s) to:\n{folder}")
+        self._refresh_photo_list()
+        self.statusBar().showMessage(f"Auto-built {len(spreads)} sheets", 5000)
 
 
 __all__ = ["MainWindow"]

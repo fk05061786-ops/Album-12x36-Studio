@@ -40,3 +40,12 @@ Result: ALL 8 TASKS COMPLETE.
 - `src/ui/main_window.py` + `src/ui/canvas_view.py`: confirmed PySide6 imports/signals/slots, `QToolBar`/`QAction` wiring, `Auto-Build Album` action connected, drag-drop URL -> `photo_dropped` -> placement update, spread strip refresh on build/select/add/duplicate/delete; canvas clears template pixmap when path is empty/invalid.
 - Tests updated: `tests/smoke_test_core.py` now covers `auto_album` and recursive template scan args.
 - Verification: `python3 -m py_compile $(find src tests -name '*.py' -print | sort)` PASS; `python3 tests/smoke_test_core.py` PASS (`ALL_CORE_SMOKE_TESTS_PASSED`).
+
+## PREMIUM_UI_PASS
+- Added `src/ui/colors.py`, `src/ui/theme.py`, `src/ui/theme.qss` (dark charcoal/slate + warm gold, light proofing theme, live theme switching helpers).
+- Added `src/utils/preferences.py` (JSON persistence for last folders, theme mode, JPG quality; no PySide6).
+- Upgraded `src/ui/canvas_view.py` (optional center-crease/safe-margin guides toggle, slot selection highlight, context menu: Reset Fit / Rotate 90° / Clear Slot).
+- Upgraded `src/ui/main_window.py` (single-row toolbar, template search/filter All/PSD/PNG, photo Used badge + Hide Used toggle, Slot Inspector Zoom/Pan X/Y/Rotate/Reset/Clear wired to spread placements, Export All Sheets with progress dialog + JPG quality + post-export folder prompt, shortcuts Ctrl+S/O/E/B/Del, per-template warning tooltip/badge).
+- Updated `src/core/exporter.py` to accept optional JPG quality (PySide6-free).
+- Verification (Termux/headless): `python3 -m py_compile $(find src tests -name '*.py' -print | sort)` => `COMPILE_ALL_OK`; `python3 tests/smoke_test_core.py` => `ALL_CORE_SMOKE_TESTS_PASSED`.
+- GUI runtime not launched (Termux/proot constraint; PySide6 not installed here).

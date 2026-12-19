@@ -81,6 +81,7 @@ def render_12x36_sheet(
     template_path: str,
     photo_placements: list[dict],
     output_path: str,
+    quality: int = 95,
 ) -> Path:
     Image, ImageOps = _load_pil()
     canvas = Image.new("RGB", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), (255, 255, 255))
@@ -109,7 +110,8 @@ def render_12x36_sheet(
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(out, "JPEG", quality=95, dpi=(300, 300))
+    q = max(70, min(100, int(quality or 95)))
+    canvas.save(out, "JPEG", quality=q, dpi=(300, 300))
     return out
 
 
@@ -117,6 +119,7 @@ def export_project_sheets(
     project_data: dict[str, Any],
     output_dir: str | Path,
     progress_callback: ProgressCallback | None = None,
+    quality: int = 95,
 ) -> list[Path]:
     """Export every spread in a project to a 300 DPI 12x36 JPG sheet."""
     output = Path(output_dir)
@@ -131,7 +134,32 @@ def export_project_sheets(
         out_path = output / f"sheet_{index:02d}.jpg"
         if progress_callback:
             progress_callback(index, total, str(out_path))
-        exported.append(render_12x36_sheet(template_path or "", placements, str(out_path)))
+        Image, ImageOps = _load_pil()
+        canvas = Image.new("RGB", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), (255, 255, 255))
+        for item in placements:
+            photo_path = item.get("photo_path") or item.get("path")
+            box = item.get("box")
+            if not photo_path or not box or len(box) != 4:
+                continue
+            with Image.open(photo_path) as img:
+                fitted = _fit_placement(
+                    img,
+                    box,
+                    item.get("zoom", 1.0),
+                    item.get("pan_x", 0.0),
+                    item.get("pan_y", 0.0),
+                    item.get("rotation", 0.0),
+                    Image,
+                    ImageOps,
+                )
+                if fitted is not None:
+                    photo, (px, py), _ = fitted
+                    canvas.paste(photo, (px, py))
+        _apply_template(canvas, template_path or "", Image)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        q = max(70, min(100, int(quality or 95)))
+        canvas.save(out_path, "JPEG", quality=q, dpi=(300, 300))
+        exported.append(out_path)
     return exported
 
 

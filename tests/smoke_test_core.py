@@ -8,7 +8,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.core import auto_album, exporter, photo_manager, slot_detector, template_loader  # noqa: E402
+from src.core import (  # noqa: E402
+    auto_album,
+    exporter,
+    photo_manager,
+    slot_detector,
+    slot_overrides,
+    template_loader,
+)
 from src.utils import project_io  # noqa: E402
 
 
@@ -51,6 +58,87 @@ def check_slot_detector():
             assert 0 <= x <= slot_detector.SHEET_WIDTH_PX - w
             assert 0 <= y <= slot_detector.SHEET_HEIGHT_PX - h
     assert slot_detector.detect_slots("/no/such.png", expected_count=4) == slot_detector.preset_grid(4)
+
+
+def check_slot_overrides():
+    import json
+
+    with tempfile.TemporaryDirectory() as tmp:
+        template = Path(tmp) / "my template.psd"
+        template.write_bytes(b"not a real psd")
+        override_dir = Path(tmp) / "overrides"
+
+        # Nothing saved yet.
+        assert slot_overrides.load_slot_override(template, override_dir) is None
+        assert slot_overrides.has_slot_override(template, override_dir) is False
+
+        # Validation: clamp to sheet, enforce minimum size, skip garbage.
+        validated = slot_overrides.validate_slots(
+            [
+                [100, 50, 1000, 800],
+                [-50, -40, 1200, 900],
+                [10700, 3590, 800, 400],
+                [10, 10, 5, 5],
+                ["bad"],
+            ]
+        )
+        assert validated[0] == [100, 50, 1000, 800], validated
+        assert validated[1] == [0, 0, 1200, 900], validated
+        assert validated[2] == [10000, 3200, 800, 400], validated
+        assert validated[3] == [10, 10, 20, 20], validated
+        assert len(validated) == 4, validated
+
+        # Same template name in another folder must not collide.
+        other = Path(tmp) / "sub" / "my template.psd"
+        other.parent.mkdir()
+        other.write_bytes(b"x")
+        assert slot_overrides.override_path_for(template, override_dir) != slot_overrides.override_path_for(
+            other, override_dir
+        )
+
+        # Save / load round-trip.
+        saved = slot_overrides.save_slot_override(
+            template, [[10, 20, 300, 400], [500, 600, 700, 800]], override_dir=override_dir
+        )
+        assert saved.is_file() and saved.parent == override_dir
+        assert slot_overrides.has_slot_override(template, override_dir)
+        loaded = slot_overrides.load_slot_override(template, override_dir)
+        assert loaded == [[10, 20, 300, 400], [500, 600, 700, 800]], loaded
+
+        # detect_slots prefers the override and can bypass it for raw detection.
+        original_dir = slot_overrides.default_override_dir
+        slot_overrides.default_override_dir = lambda: override_dir
+        try:
+            assert slot_detector.detect_slots(template) == loaded
+            assert slot_detector.detect_slots(template, use_overrides=False) != loaded
+        finally:
+            slot_overrides.default_override_dir = original_dir
+
+        # Corrupted / empty JSON falls back cleanly instead of crashing.
+        import logging
+
+        logging.disable(logging.WARNING)
+        try:
+            saved.write_text("{not valid json", encoding="utf-8")
+            assert slot_overrides.load_slot_override(template, override_dir) is None
+            saved.write_text(json.dumps({"slots": []}), encoding="utf-8")
+            assert slot_overrides.load_slot_override(template, override_dir) is None
+        finally:
+            logging.disable(logging.NOTSET)
+
+        # Empty layouts are refused.
+        try:
+            slot_overrides.save_slot_override(template, [], override_dir=override_dir)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("empty layout should not be saved")
+
+        # Delete is idempotent.
+        slot_overrides.save_slot_override(template, [[1, 2, 300, 400]], override_dir=override_dir)
+        assert slot_overrides.delete_slot_override(template, override_dir) is True
+        assert slot_overrides.delete_slot_override(template, override_dir) is False
+        assert slot_overrides.load_slot_override(template, override_dir) is None
 
 
 def check_exporter():
@@ -250,6 +338,7 @@ if __name__ == "__main__":
     check("photo_manager", check_photo_manager)
     check("project_io", check_project_io)
     check("slot_detector", check_slot_detector)
+    check("slot_overrides", check_slot_overrides)
     check("exporter", check_exporter)
     check("auto_album", check_auto_album)
     check("auto_album matching", check_auto_album_matching)

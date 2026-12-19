@@ -35,6 +35,7 @@ from src.core.auto_album import build_album_spreads, plan_sheet_count
 from src.core.exporter import export_project_sheets, render_12x36_sheet
 from src.core.photo_manager import scan_photos
 from src.core.slot_detector import detect_slots
+from src.core.slot_overrides import delete_slot_override, has_slot_override, save_slot_override
 from src.core.template_loader import scan_templates
 from src.ui.canvas_view import CanvasView
 from src.ui.theme import apply_theme
@@ -61,6 +62,7 @@ class MainWindow(QMainWindow):
         self.photos: list[dict] = []
         self.current_spread = 0
         self.selected_slot = -1
+        self._slot_baseline: list[list[int]] = []
 
         self._build_actions()
         self._build_ui()
@@ -173,6 +175,7 @@ class MainWindow(QMainWindow):
         self.canvas.slot_selected.connect(self._on_slot_selected)
         self.canvas.photo_dropped.connect(self._on_photo_dropped)
         self.canvas.slot_context_action.connect(self._on_slot_context_action)
+        self.canvas.slots_changed.connect(self._on_canvas_slots_changed)
 
         view_row = QHBoxLayout()
         view_row.setSpacing(6)
@@ -296,6 +299,53 @@ class MainWindow(QMainWindow):
         self.pan_y_spin.valueChanged.connect(self._apply_inspector_changes)
         insp.addWidget(self.pan_y_spin, 2, 3)
 
+        self.slot_x_spin = QSpinBox()
+        self.slot_x_spin.setRange(0, 10800)
+        self.slot_y_spin = QSpinBox()
+        self.slot_y_spin.setRange(0, 3600)
+        self.slot_w_spin = QSpinBox()
+        self.slot_w_spin.setRange(20, 10800)
+        self.slot_h_spin = QSpinBox()
+        self.slot_h_spin.setRange(20, 3600)
+        for spin in (self.slot_x_spin, self.slot_y_spin, self.slot_w_spin, self.slot_h_spin):
+            spin.setEnabled(False)
+            spin.valueChanged.connect(self._apply_slot_geometry)
+        insp.addWidget(QLabel("X"), 3, 0)
+        insp.addWidget(self.slot_x_spin, 3, 1)
+        insp.addWidget(QLabel("Y"), 3, 2)
+        insp.addWidget(self.slot_y_spin, 3, 3)
+        insp.addWidget(QLabel("W"), 4, 0)
+        insp.addWidget(self.slot_w_spin, 4, 1)
+        insp.addWidget(QLabel("H"), 4, 2)
+        insp.addWidget(self.slot_h_spin, 4, 3)
+
+        edit_row = QHBoxLayout()
+        edit_row.setSpacing(6)
+        self.edit_slots_btn = QPushButton("Edit Slots")
+        self.edit_slots_btn.setCheckable(True)
+        self.edit_slots_btn.toggled.connect(self._toggle_slot_edit_mode)
+        self.add_slot_btn = QPushButton("Add Slot")
+        self.add_slot_btn.setEnabled(False)
+        self.add_slot_btn.clicked.connect(self._add_slot)
+        self.delete_slot_btn = QPushButton("Delete Slot")
+        self.delete_slot_btn.setEnabled(False)
+        self.delete_slot_btn.clicked.connect(self._delete_slot)
+        for w in (self.edit_slots_btn, self.add_slot_btn, self.delete_slot_btn):
+            edit_row.addWidget(w)
+        insp.addLayout(edit_row, 5, 0, 1, 4)
+
+        save_row = QHBoxLayout()
+        save_row.setSpacing(6)
+        self.save_slots_btn = QPushButton("Save Slot Layout")
+        self.save_slots_btn.setEnabled(False)
+        self.save_slots_btn.clicked.connect(self._save_slot_layout)
+        self.reset_slots_btn = QPushButton("Reset to Auto-Detect")
+        self.reset_slots_btn.setEnabled(False)
+        self.reset_slots_btn.clicked.connect(self._reset_slot_layout)
+        save_row.addWidget(self.save_slots_btn)
+        save_row.addWidget(self.reset_slots_btn)
+        insp.addLayout(save_row, 6, 0, 1, 4)
+
         btn_row = QHBoxLayout()
         btn_row.setSpacing(6)
         self.rotate90_btn = QPushButton("Rotate 90°")
@@ -306,7 +356,7 @@ class MainWindow(QMainWindow):
         self.clear_btn.clicked.connect(self.clear_selected_slot)
         for b in (self.rotate90_btn, self.reset_btn, self.clear_btn):
             btn_row.addWidget(b)
-        insp.addLayout(btn_row, 3, 0, 1, 4)
+        insp.addLayout(btn_row, 7, 0, 1, 4)
         right_layout.addWidget(inspector)
 
         for pane, stretch in ((left, 2), (center, 5), (right, 2)):
@@ -461,6 +511,8 @@ class MainWindow(QMainWindow):
         self.canvas.select_slot(-1)
         self._sync_inspector()
         message = f"Template loaded: {Path(path).name} ({len(slots)} slots)"
+        if has_slot_override(path):
+            message += " [manual layout]"
         if not slots:
             message += " - no placeholder detected, template art shown without slots"
         self.statusBar().showMessage(message, 5000)
@@ -665,6 +717,171 @@ class MainWindow(QMainWindow):
             return [int(r.x()), int(r.y()), int(r.width()), int(r.height())]
         return [0, 0, 0, 0]
 
+    # ---------- Manual slot editing ----------
+
+    def _current_template_path(self) -> str:
+        spreads = self.project.get("spreads", []) or []
+        if 0 <= self.current_spread < len(spreads) and isinstance(spreads[self.current_spread], dict):
+            return str(spreads[self.current_spread].get("template_path") or "")
+        return ""
+
+    def _toggle_slot_edit_mode(self, checked: bool) -> None:
+        self.canvas.set_slot_edit_mode(checked)
+        if checked:
+            # Remember the layout placements were made against for save-time remapping.
+            self._slot_baseline = self.canvas.slot_boxes()
+        for widget in (self.add_slot_btn, self.delete_slot_btn, self.save_slots_btn, self.reset_slots_btn):
+            widget.setEnabled(checked)
+        self.edit_slots_btn.setText("Done Editing" if checked else "Edit Slots")
+        # Delete is reserved for removing a slot while editing.
+        self._action_clear_slot.setEnabled(not checked)
+        if checked:
+            self.statusBar().showMessage(
+                "Slot edit mode: click a slot, drag to move, drag handles to resize, Delete to remove",
+                6000,
+            )
+        else:
+            self.statusBar().showMessage("Slot edit mode off", 2000)
+
+    def _add_slot(self) -> None:
+        index = self.canvas.add_slot()
+        self.selected_slot = index
+        self.canvas.select_slot(index)
+        self._sync_inspector()
+
+    def _delete_slot(self) -> None:
+        if self.selected_slot < 0:
+            self.statusBar().showMessage("Select a slot to delete", 2500)
+            return
+        self.canvas.delete_slot(self.selected_slot)
+        self.selected_slot = self.canvas.selected_slot()
+        self._sync_inspector()
+
+    def _on_canvas_slots_changed(self, boxes: list) -> None:
+        self.selected_slot = self.canvas.selected_slot()
+        self._sync_inspector()
+        self.statusBar().showMessage(
+            f"Slot layout changed ({len(boxes)} slots) - click Save Slot Layout to keep it", 4000
+        )
+
+    def _sync_slot_spins(self) -> None:
+        box = self.canvas.slot_box(self.selected_slot) if self.selected_slot >= 0 else None
+        spins = (self.slot_x_spin, self.slot_y_spin, self.slot_w_spin, self.slot_h_spin)
+        for spin in spins:
+            spin.blockSignals(True)
+        if box:
+            self.slot_x_spin.setValue(box[0])
+            self.slot_y_spin.setValue(box[1])
+            self.slot_w_spin.setValue(box[2])
+            self.slot_h_spin.setValue(box[3])
+        for spin in spins:
+            spin.setEnabled(bool(box))
+            spin.blockSignals(False)
+
+    def _apply_slot_geometry(self) -> None:
+        if self.selected_slot < 0:
+            return
+        self.canvas.set_slot_box(
+            self.selected_slot,
+            [
+                self.slot_x_spin.value(),
+                self.slot_y_spin.value(),
+                self.slot_w_spin.value(),
+                self.slot_h_spin.value(),
+            ],
+        )
+
+    def _save_slot_layout(self) -> None:
+        template_path = self._current_template_path()
+        if not template_path:
+            self.statusBar().showMessage("No template on this sheet", 3000)
+            return
+        boxes = self.canvas.slot_boxes()
+        try:
+            save_slot_override(template_path, boxes)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Save Slot Layout", str(exc))
+            return
+        except OSError as exc:
+            QMessageBox.critical(self, "Save Slot Layout", f"Could not save layout: {exc}")
+            return
+        # Keep photo assignments: match each placement's old box to the new slot
+        # layout; placements whose slot disappeared are dropped.
+        spread = self._ensure_spread()
+        placements = self._remap_placements(
+            spread.get("placements") or [], self._slot_baseline or boxes, boxes
+        )
+        self._sync_spread_placements(placements)
+        self._select_spread(self.current_spread)
+        self.statusBar().showMessage(f"Saved {len(boxes)} slots for {Path(template_path).name}", 6000)
+
+    @staticmethod
+    def _box_overlap(a: list[int], b: list[int]) -> float:
+        """Intersection over the smaller area - tolerant to slots being resized."""
+        ax, ay, aw, ah = (int(v) for v in a[:4])
+        bx, by, bw, bh = (int(v) for v in b[:4])
+        left, top = max(ax, bx), max(ay, by)
+        right, bottom = min(ax + aw, bx + bw), min(ay + ah, by + bh)
+        if right <= left or bottom <= top:
+            return 0.0
+        intersection = float((right - left) * (bottom - top))
+        return intersection / float(max(1, min(aw * ah, bw * bh)))
+
+    def _remap_placements(
+        self,
+        placements: list,
+        old_boxes: list[list[int]],
+        new_boxes: list[list[int]],
+        min_overlap: float = 0.3,
+    ) -> list[dict]:
+        """Re-index placements after slot edits: best overlap wins, deleted slots drop."""
+        best: dict[int, tuple[float, dict]] = {}
+        for placement in placements:
+            if not isinstance(placement, dict):
+                continue
+            old_index = int(placement.get("slot_index", -1))
+            old_box = placement.get("box")
+            if not old_box and 0 <= old_index < len(old_boxes):
+                old_box = old_boxes[old_index]
+            if not old_box:
+                continue
+            scored = [(self._box_overlap(old_box, box), index) for index, box in enumerate(new_boxes)]
+            score, new_index = max(scored, default=(0.0, -1))
+            if new_index < 0 or score < min_overlap:
+                continue
+            current = best.get(new_index)
+            if current is None or score > current[0]:
+                updated = dict(placement)
+                updated["slot_index"] = new_index
+                updated["box"] = list(new_boxes[new_index])
+                best[new_index] = (score, updated)
+        return [best[index][1] for index in sorted(best)]
+
+    def _reset_slot_layout(self) -> None:
+        template_path = self._current_template_path()
+        if not template_path:
+            self.statusBar().showMessage("No template on this sheet", 3000)
+            return
+        if not has_slot_override(template_path):
+            self.statusBar().showMessage("No saved slot layout for this template", 3000)
+            return
+        answer = QMessageBox.question(
+            self,
+            "Reset to Auto-Detect",
+            f"Delete the saved slot layout for {Path(template_path).name} and re-run detection?",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        delete_slot_override(template_path)
+        raw = detect_slots(template_path, fallback=False, use_overrides=False)
+        spread = self._ensure_spread()
+        placements = self._remap_placements(
+            spread.get("placements") or [], self._slot_baseline or raw, raw
+        )
+        self._sync_spread_placements(placements)
+        self._select_spread(self.current_spread)
+        self.statusBar().showMessage(f"Reset to auto-detect: {len(raw)} slots for {Path(template_path).name}", 5000)
+
     # ---------- Inspector ----------
 
     def _current_placement(self) -> dict | None:
@@ -694,6 +911,7 @@ class MainWindow(QMainWindow):
         self.rotate_spin.setValue(int(float((p or {}).get("rotation", 0.0) or 0.0)))
         for w in widgets:
             w.blockSignals(False)
+        self._sync_slot_spins()
 
     def _apply_inspector_changes(self) -> None:
         if self.selected_slot < 0:

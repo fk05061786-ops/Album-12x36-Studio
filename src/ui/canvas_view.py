@@ -20,6 +20,23 @@ from src.core.template_loader import template_preview
 # Safe margin: 0.25 inch inside trim at 300 DPI.
 SAFE_MARGIN_PX = 75
 
+# Manual slot editing: handle size in sheet pixels (visible when fitted).
+HANDLE_SIZE = 140
+MIN_EDIT_SLOT_PX = 100
+MAX_UNDO_STEPS = 50
+
+_HANDLE_CURSORS = {
+    "tl": Qt.CursorShape.SizeFDiagCursor,
+    "br": Qt.CursorShape.SizeFDiagCursor,
+    "tr": Qt.CursorShape.SizeBDiagCursor,
+    "bl": Qt.CursorShape.SizeBDiagCursor,
+    "t": Qt.CursorShape.SizeVerCursor,
+    "b": Qt.CursorShape.SizeVerCursor,
+    "l": Qt.CursorShape.SizeHorCursor,
+    "r": Qt.CursorShape.SizeHorCursor,
+    "move": Qt.CursorShape.SizeAllCursor,
+}
+
 
 def _pixmap_from_photo(path: str) -> QPixmap:
     """Load a photo with EXIF orientation applied (QPixmap alone ignores EXIF)."""
@@ -49,6 +66,7 @@ class SlotRectItem(QGraphicsRectItem):
         super().__init__(rect)
         self.slot_index = index
         self._selected = False
+        self._editable = False
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setAcceptHoverEvents(True)
         self.setZValue(10)
@@ -57,17 +75,71 @@ class SlotRectItem(QGraphicsRectItem):
     def set_selected_visual(self, selected: bool) -> None:
         self._selected = bool(selected)
         self._apply_style()
+        self.update()
+
+    def set_editable(self, editable: bool) -> None:
+        self._editable = bool(editable)
+        self._apply_style()
+        self.update()
+
+    def handle_rects(self) -> dict[str, QRectF]:
+        """Corner/edge resize handles in item coordinates (sheet space)."""
+        rect = self.rect()
+        half = HANDLE_SIZE / 2
+        cx, cy = rect.center().x(), rect.center().y()
+        return {
+            "tl": QRectF(rect.left() - half, rect.top() - half, HANDLE_SIZE, HANDLE_SIZE),
+            "t": QRectF(cx - half, rect.top() - half, HANDLE_SIZE, HANDLE_SIZE),
+            "tr": QRectF(rect.right() - half, rect.top() - half, HANDLE_SIZE, HANDLE_SIZE),
+            "r": QRectF(rect.right() - half, cy - half, HANDLE_SIZE, HANDLE_SIZE),
+            "br": QRectF(rect.right() - half, rect.bottom() - half, HANDLE_SIZE, HANDLE_SIZE),
+            "b": QRectF(cx - half, rect.bottom() - half, HANDLE_SIZE, HANDLE_SIZE),
+            "bl": QRectF(rect.left() - half, rect.bottom() - half, HANDLE_SIZE, HANDLE_SIZE),
+            "l": QRectF(rect.left() - half, cy - half, HANDLE_SIZE, HANDLE_SIZE),
+        }
 
     def _apply_style(self) -> None:
-        if self._selected:
+        if self._editable:
+            if self._selected:
+                self.setPen(QPen(QColor("#ffd24d"), 0))
+                self.setBrush(QBrush(QColor(255, 210, 77, 35)))
+            else:
+                self.setPen(QPen(QColor("#00d1ff"), 0))
+                self.setBrush(QBrush(QColor(0, 209, 255, 22)))
+        elif self._selected:
             self.setPen(QPen(QColor("#d8b86f"), 10))
             self.setBrush(QBrush(QColor(216, 184, 111, 40)))
         else:
             self.setPen(QPen(QColor("#8a8f98"), 6))
             self.setBrush(QBrush(QColor(120, 130, 140, 18)))
 
+    def paint(self, painter, option, widget=None):
+        super().paint(painter, option, widget)
+        if not self._editable:
+            return
+        painter.save()
+        font = painter.font()
+        font.setPixelSize(int(HANDLE_SIZE * 1.05))
+        font.setBold(True)
+        painter.setFont(font)
+        label_rect = QRectF(
+            self.rect().left() + 8,
+            self.rect().top() + 8,
+            HANDLE_SIZE * 2.1,
+            HANDLE_SIZE * 1.25,
+        )
+        painter.fillRect(label_rect, QColor("#ffd24d"))
+        painter.setPen(QColor("#0b0c0e"))
+        painter.drawText(label_rect, Qt.AlignmentFlag.AlignCenter, str(self.slot_index + 1))
+        if self._selected:
+            painter.setBrush(QBrush(QColor("#ffffff")))
+            painter.setPen(QPen(QColor("#0b0c0e"), 0))
+            for handle in self.handle_rects().values():
+                painter.drawRect(handle)
+        painter.restore()
+
     def hoverEnterEvent(self, event):
-        if not self._selected:
+        if not self._selected and not self._editable:
             self.setBrush(QBrush(QColor(200, 164, 93, 35)))
         super().hoverEnterEvent(event)
 
@@ -82,6 +154,7 @@ class CanvasView(QGraphicsView):
     slot_selected = Signal(int)
     photo_dropped = Signal(int, str)
     slot_context_action = Signal(int, str)  # slot_index, action_name
+    slots_changed = Signal(list)  # emitted after add/delete/move/resize/undo/redo
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -91,6 +164,7 @@ class CanvasView(QGraphicsView):
         self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self.setDragMode(type(self).DragMode.RubberBandDrag)
         self.setBackgroundBrush(QBrush(QColor("#151618")))
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self._sheet_item = QGraphicsPixmapItem()
         self._sheet_item.setPos(0, 0)
@@ -103,6 +177,15 @@ class CanvasView(QGraphicsView):
         self._guide_items: list[QGraphicsItem] = []
         self._show_guides = False
         self._selected_slot = -1
+
+        # Manual slot editing state.
+        self._slot_edit_mode = False
+        self._drag_handle: str | None = None
+        self._drag_start = QPointF()
+        self._drag_origin = QRectF()
+        self._drag_snapshot: list[list[int]] = []
+        self._undo_stack: list[list[list[int]]] = []
+        self._redo_stack: list[list[list[int]]] = []
         self.set_slots([])
 
     def scene_rect(self) -> QRectF:
@@ -157,6 +240,11 @@ class CanvasView(QGraphicsView):
     # ---------- Slots / template ----------
 
     def set_slots(self, boxes: list[list[int]]) -> None:
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._rebuild_slots(boxes)
+
+    def _rebuild_slots(self, boxes: list[list[int]], fit: bool = True) -> None:
         for slot in self._slots:
             self._scene.removeItem(slot)
         self._slots = []
@@ -176,12 +264,14 @@ class CanvasView(QGraphicsView):
             w = max(1, min(w, SHEET_WIDTH_PX - x))
             h = max(1, min(h, SHEET_HEIGHT_PX - y))
             slot = SlotRectItem(QRectF(x, y, w, h), index)
+            slot.set_editable(self._slot_edit_mode)
             self._scene.addItem(slot)
             self._slots.append(slot)
 
         self._scene.setSceneRect(self.scene_rect())
         self._rebuild_guides()
-        self.fitInView(self.scene_rect(), Qt.AspectRatioMode.KeepAspectRatio)
+        if fit:
+            self.fitInView(self.scene_rect(), Qt.AspectRatioMode.KeepAspectRatio)
 
     def set_template(self, image_path: str) -> None:
         preview_path = ""
@@ -218,6 +308,163 @@ class CanvasView(QGraphicsView):
         self._selected_slot = slot_index if 0 <= slot_index < len(self._slots) else -1
         for slot in self._slots:
             slot.set_selected_visual(slot.slot_index == self._selected_slot)
+
+    # ---------- Manual slot editing ----------
+
+    def slot_edit_mode(self) -> bool:
+        return self._slot_edit_mode
+
+    def set_slot_edit_mode(self, enabled: bool) -> None:
+        self._slot_edit_mode = bool(enabled)
+        self._drag_handle = None
+        for slot in self._slots:
+            slot.set_editable(self._slot_edit_mode)
+        if self._slot_edit_mode:
+            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+            self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+            self.setFocus()
+        else:
+            self.setDragMode(QGraphicsView.DragMode.RubberBandDrag)
+            self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+
+    def slot_boxes(self) -> list[list[int]]:
+        boxes: list[list[int]] = []
+        for slot in self._slots:
+            rect = slot.rect()
+            boxes.append(
+                [int(round(rect.x())), int(round(rect.y())), int(round(rect.width())), int(round(rect.height()))]
+            )
+        return boxes
+
+    def slot_box(self, index: int) -> list[int] | None:
+        if not 0 <= index < len(self._slots):
+            return None
+        rect = self._slots[index].rect()
+        return [int(round(rect.x())), int(round(rect.y())), int(round(rect.width())), int(round(rect.height()))]
+
+    @staticmethod
+    def _clamped_rect(rect: QRectF, min_size: int = MIN_EDIT_SLOT_PX) -> QRectF:
+        width = max(float(min_size), min(rect.width(), float(SHEET_WIDTH_PX)))
+        height = max(float(min_size), min(rect.height(), float(SHEET_HEIGHT_PX)))
+        x = max(0.0, min(rect.x(), SHEET_WIDTH_PX - width))
+        y = max(0.0, min(rect.y(), SHEET_HEIGHT_PX - height))
+        return QRectF(x, y, width, height)
+
+    def set_slot_box(self, index: int, box: list[int], record: bool = True) -> None:
+        """Numerically update one slot (used by the inspector spinboxes)."""
+        if not 0 <= index < len(self._slots) or len(box) != 4:
+            return
+        rect = self._clamped_rect(QRectF(float(box[0]), float(box[1]), float(box[2]), float(box[3])))
+        if self._slots[index].rect() == rect:
+            return
+        before = self.slot_boxes()
+        self._slots[index].setRect(rect)
+        if record:
+            self._push_undo(before)
+            self._emit_slots_changed()
+
+    def add_slot(self) -> int:
+        """Append a centred, offset slot; returns its index."""
+        before = self.slot_boxes()
+        width, height = 1800, 1200
+        offset = (len(self._slots) % 5) * 150
+        x = max(0, min((SHEET_WIDTH_PX - width) // 2 + offset, SHEET_WIDTH_PX - width))
+        y = max(0, min((SHEET_HEIGHT_PX - height) // 2 + offset, SHEET_HEIGHT_PX - height))
+        item = SlotRectItem(QRectF(x, y, width, height), len(self._slots))
+        item.set_editable(True)
+        self._scene.addItem(item)
+        self._slots.append(item)
+        self.select_slot(len(self._slots) - 1)
+        self._push_undo(before)
+        self._emit_slots_changed()
+        return self._selected_slot
+
+    def delete_slot(self, index: int | None = None) -> None:
+        if index is None:
+            index = self._selected_slot
+        if not 0 <= index < len(self._slots):
+            return
+        before = self.slot_boxes()
+        item = self._slots.pop(index)
+        self._scene.removeItem(item)
+        self._photo_items.pop(index, None)
+        self._slot_placements.pop(index, None)
+        for key in sorted(k for k in self._photo_items if k > index):
+            self._photo_items[key - 1] = self._photo_items.pop(key)
+        for key in sorted(k for k in self._slot_placements if k > index):
+            self._slot_placements[key - 1] = self._slot_placements.pop(key)
+        for new_index, slot in enumerate(self._slots):
+            slot.slot_index = new_index
+        self.select_slot(min(index, len(self._slots) - 1))
+        self._push_undo(before)
+        self._emit_slots_changed()
+
+    def undo_slot_edit(self) -> None:
+        if not self._undo_stack:
+            return
+        self._redo_stack.append(self.slot_boxes())
+        self._restore_slot_boxes(self._undo_stack.pop())
+
+    def redo_slot_edit(self) -> None:
+        if not self._redo_stack:
+            return
+        self._undo_stack.append(self.slot_boxes())
+        self._restore_slot_boxes(self._redo_stack.pop())
+
+    def can_undo_slot_edit(self) -> bool:
+        return bool(self._undo_stack)
+
+    def can_redo_slot_edit(self) -> bool:
+        return bool(self._redo_stack)
+
+    def _restore_slot_boxes(self, boxes: list[list[int]]) -> None:
+        index = self._selected_slot
+        self._rebuild_slots(boxes, fit=False)
+        if self._slots:
+            self.select_slot(min(max(index, 0), len(self._slots) - 1))
+        else:
+            self.select_slot(-1)
+        self._emit_slots_changed()
+
+    def _push_undo(self, before: list[list[int]]) -> None:
+        self._undo_stack.append(before)
+        if len(self._undo_stack) > MAX_UNDO_STEPS:
+            self._undo_stack.pop(0)
+        self._redo_stack.clear()
+
+    def _emit_slots_changed(self) -> None:
+        self.slots_changed.emit(self.slot_boxes())
+
+    def _handle_at(self, scene_pos: QPointF) -> str | None:
+        if not 0 <= self._selected_slot < len(self._slots):
+            return None
+        for name, rect in self._slots[self._selected_slot].handle_rects().items():
+            if rect.contains(scene_pos):
+                return name
+        return None
+
+    def _edited_rect(self, origin: QRectF, handle: str, delta: QPointF) -> QRectF:
+        if handle == "move":
+            x = max(0.0, min(origin.x() + delta.x(), SHEET_WIDTH_PX - origin.width()))
+            y = max(0.0, min(origin.y() + delta.y(), SHEET_HEIGHT_PX - origin.height()))
+            return QRectF(x, y, origin.width(), origin.height())
+
+        left, top = origin.left(), origin.top()
+        right, bottom = origin.right(), origin.bottom()
+        if "l" in handle:
+            left += delta.x()
+        if "r" in handle:
+            right += delta.x()
+        if "t" in handle:
+            top += delta.y()
+        if "b" in handle:
+            bottom += delta.y()
+
+        left = max(0.0, min(left, SHEET_WIDTH_PX - MIN_EDIT_SLOT_PX))
+        right = max(left + MIN_EDIT_SLOT_PX, min(right, float(SHEET_WIDTH_PX)))
+        top = max(0.0, min(top, SHEET_HEIGHT_PX - MIN_EDIT_SLOT_PX))
+        bottom = max(top + MIN_EDIT_SLOT_PX, min(bottom, float(SHEET_HEIGHT_PX)))
+        return QRectF(left, top, right - left, bottom - top)
 
     # ---------- Photo placement ----------
 
@@ -303,13 +550,91 @@ class CanvasView(QGraphicsView):
     # ---------- Interaction ----------
 
     def mousePressEvent(self, event):
+        if self._slot_edit_mode and event.button() == Qt.MouseButton.LeftButton:
+            scene_pos = self.mapToScene(event.position().toPoint())
+            handle = self._handle_at(scene_pos)
+            item = self.itemAt(event.position().toPoint())
+            if handle is not None and self._selected_slot >= 0:
+                self._drag_handle = handle
+                self._drag_start = scene_pos
+                self._drag_origin = QRectF(self._slots[self._selected_slot].rect())
+                self._drag_snapshot = self.slot_boxes()
+                event.accept()
+                return
+            if isinstance(item, SlotRectItem):
+                self.select_slot(item.slot_index)
+                self.slot_selected.emit(item.slot_index)
+                self._drag_handle = "move"
+                self._drag_start = scene_pos
+                self._drag_origin = QRectF(item.rect())
+                self._drag_snapshot = self.slot_boxes()
+                event.accept()
+                return
+            self.select_slot(-1)
+            self.slot_selected.emit(-1)
+            event.accept()
+            return
+
         item = self.itemAt(event.position().toPoint())
         if isinstance(item, SlotRectItem):
             self.select_slot(item.slot_index)
             self.slot_selected.emit(item.slot_index)
         super().mousePressEvent(event)
 
+    def mouseMoveEvent(self, event):
+        if self._slot_edit_mode:
+            scene_pos = self.mapToScene(event.position().toPoint())
+            if self._drag_handle and 0 <= self._selected_slot < len(self._slots):
+                delta = scene_pos - self._drag_start
+                self._slots[self._selected_slot].setRect(
+                    self._edited_rect(self._drag_origin, self._drag_handle, delta)
+                )
+                event.accept()
+                return
+            handle = self._handle_at(scene_pos)
+            if handle is None and isinstance(self.itemAt(event.position().toPoint()), SlotRectItem):
+                handle = "move"
+            self.viewport().setCursor(_HANDLE_CURSORS.get(handle or "", Qt.CursorShape.ArrowCursor))
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event):
+        if self._slot_edit_mode and self._drag_handle:
+            if self.slot_boxes() != self._drag_snapshot:
+                self._push_undo(self._drag_snapshot)
+                self._emit_slots_changed()
+            self._drag_handle = None
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if self._slot_edit_mode:
+            key = event.key()
+            modifiers = event.modifiers()
+            ctrl = bool(modifiers & Qt.KeyboardModifier.ControlModifier)
+            if key in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace):
+                self.delete_slot()
+                event.accept()
+                return
+            if ctrl and key == Qt.Key.Key_Z:
+                if modifiers & Qt.KeyboardModifier.ShiftModifier:
+                    self.redo_slot_edit()
+                else:
+                    self.undo_slot_edit()
+                event.accept()
+                return
+            if ctrl and key == Qt.Key.Key_Y:
+                self.redo_slot_edit()
+                event.accept()
+                return
+        super().keyPressEvent(event)
+
     def contextMenuEvent(self, event):
+        if self._slot_edit_mode:
+            event.accept()
+            return
         item = self.itemAt(event.pos())
         if isinstance(item, SlotRectItem):
             slot_index = item.slot_index
@@ -341,6 +666,9 @@ class CanvasView(QGraphicsView):
             super().dragMoveEvent(event)
 
     def dropEvent(self, event):
+        if self._slot_edit_mode:
+            event.ignore()
+            return
         urls = event.mimeData().urls()
         if not urls:
             super().dropEvent(event)

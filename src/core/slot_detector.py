@@ -3,6 +3,8 @@ from __future__ import annotations
 from functools import lru_cache
 from pathlib import Path
 
+from src.core.slot_overrides import load_slot_override
+
 SHEET_WIDTH_PX = 10800
 SHEET_HEIGHT_PX = 3600
 MIN_BOX_PX = 200
@@ -573,15 +575,23 @@ def detect_slots(
     sheet_width: int = SHEET_WIDTH_PX,
     sheet_height: int = SHEET_HEIGHT_PX,
     fallback: bool = True,
+    use_overrides: bool = True,
 ) -> list[list[int]]:
     """Detect photo slots in a 12x36 PNG/PSD template, falling back to a preset grid.
 
     PNG templates use alpha transparency. PSD templates analyse the composite for
     flat placeholder rectangles, then the layer structure (name hints, smart objects,
-    clipping masks, flat colour layers). The preset grid is only used when nothing
-    is detected and ``fallback`` is true; pass ``fallback=False`` when a generic
-    grid would misrepresent the template (e.g. drawing it over a PSD composite).
+    clipping masks, flat colour layers). A saved manual override (JSON) wins over
+    detection unless ``use_overrides`` is false. The preset grid is only used when
+    nothing is detected and ``fallback`` is true; pass ``fallback=False`` when a
+    generic grid would misrepresent the template (e.g. drawing it over a PSD
+    composite).
     """
+    if use_overrides:
+        override = load_slot_override(template_path, sheet_width=sheet_width, sheet_height=sheet_height)
+        if override:
+            return override
+
     path = Path(template_path)
     boxes: list[list[int]] = []
     source_width = source_height = 0

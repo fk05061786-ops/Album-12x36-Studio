@@ -136,7 +136,7 @@ def scan_templates(
         info: dict[str, Any] = {
             "name": path.stem,
             "path": str(path.resolve()),
-            "format": suffix.lstrip("."),
+            "format": path.suffix.lstrip(".").lower(),
             "width": None,
             "height": None,
             "is_12x36": False,

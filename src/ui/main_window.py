@@ -372,7 +372,14 @@ class MainWindow(QMainWindow):
             self.load_templates(path)
 
     def load_templates(self, folder: str) -> None:
-        self.templates = scan_templates(folder, recursive=True)
+        try:
+            self.templates = scan_templates(folder, recursive=True)
+        except Exception as exc:
+            self.templates = []
+            self._refresh_template_list()
+            self.statusBar().showMessage(f"Template scan failed: {exc}", 8000)
+            QMessageBox.critical(self, "Template Scan Failed", f"Could not read templates from:\n{folder}\n\n{exc}")
+            return
         self._refresh_template_list()
         bad = [t for t in self.templates if t.get("error")]
         msg = f"Loaded {len(self.templates)} templates"
@@ -385,13 +392,14 @@ class MainWindow(QMainWindow):
         mode = (self.template_filter.currentText() or "All").upper()
         out = []
         for item in self.templates:
-            name = str(item.get("name") or Path(str(item.get("path") or "")).name)
-            ext = Path(name).suffix.lower()
-            if mode == "PSD" and ext != ".psd":
+            path = str(item.get("path") or "")
+            name = str(item.get("name") or Path(path).name)
+            fmt = str(item.get("format") or Path(path).suffix.lstrip(".")).lower()
+            if mode == "PSD" and fmt != "psd":
                 continue
-            if mode == "PNG" and ext != ".png":
+            if mode == "PNG" and fmt != "png":
                 continue
-            if query and query not in name.lower():
+            if query and query not in name.lower() and query not in Path(path).name.lower():
                 continue
             out.append(item)
         return out
@@ -401,7 +409,7 @@ class MainWindow(QMainWindow):
         for item in self._filtered_templates():
             path = str(item.get("path") or "")
             name = str(item.get("name") or Path(path).name)
-            thumb = str(item.get("thumb_path") or "")
+            thumb = str(item.get("thumbnail") or "")
             icon = QIcon(thumb) if thumb and Path(thumb).exists() else QIcon()
             list_item = QListWidgetItem(icon, name)
             list_item.setData(Qt.ItemDataRole.UserRole, item)
@@ -469,7 +477,7 @@ class MainWindow(QMainWindow):
             is_used = norm in used
             if hide_used and is_used:
                 continue
-            thumb = str(item.get("thumb_path") or "")
+            thumb = str(item.get("thumbnail") or "")
             icon = QIcon(thumb) if thumb and Path(thumb).exists() else QIcon()
             label = f"✓ {name}" if is_used else name
             list_item = QListWidgetItem(icon, label)

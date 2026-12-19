@@ -2,7 +2,7 @@
 QMainWindow, QWidget {
     background: @bg@;
     color: @text@;
-    font-size: 12px;
+    font-size: 9pt;
 }
 QToolBar {
     background: @surface@;

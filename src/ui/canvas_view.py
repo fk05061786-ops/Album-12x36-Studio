@@ -65,7 +65,8 @@ class CanvasView(QGraphicsView):
         super().__init__(parent)
         self._scene = QGraphicsScene(self)
         self.setScene(self._scene)
-        self.setRenderHint(type(self).RenderHint.Antialiasing, True)
+        from PySide6.QtGui import QPainter
+        self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         self.setDragMode(type(self).DragMode.RubberBandDrag)
         self.setBackgroundBrush(QBrush(QColor("#151618")))
 

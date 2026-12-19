@@ -12,6 +12,7 @@ from src.core import (  # noqa: E402
     auto_album,
     exporter,
     photo_manager,
+    psd_compositor,
     slot_detector,
     slot_overrides,
     template_loader,
@@ -139,6 +140,125 @@ def check_slot_overrides():
         assert slot_overrides.delete_slot_override(template, override_dir) is True
         assert slot_overrides.delete_slot_override(template, override_dir) is False
         assert slot_overrides.load_slot_override(template, override_dir) is None
+
+
+def _layer_record(index, bbox, visible=True, kind="pixel", clipping=False, blend="NORMAL", effects=False):
+    return {
+        "index": index,
+        "name": f"Layer {index}",
+        "kind": kind,
+        "visible": visible,
+        "bbox": bbox,
+        "clipping": clipping,
+        "blend_mode": blend,
+        "has_effects": effects,
+        "opacity": 255,
+        "is_group": kind == "group",
+    }
+
+
+def check_psd_compositor():
+    slot = [100, 100, 1000, 600]
+    records = [
+        _layer_record(0, [0, 0, 4000, 1200]),
+        _layer_record(1, [120, 120, 960, 560]),
+        _layer_record(2, [150, 150, 400, 200], kind="type"),
+        _layer_record(3, [2000, 0, 1500, 1000], blend="MULTIPLY", effects=True),
+    ]
+    plan = psd_compositor.plan_layer_split(records, [slot])
+    assert plan["mode"] == "layered", plan
+    assert plan["split_index"] == 1, plan
+    assert plan["foreground_indexes"] == [2, 3], plan  # bottom-to-top order kept
+
+    # Hidden layers are excluded: no phantom foreground.
+    hidden = [dict(r, visible=(r["index"] < 2)) for r in records]
+    plan = psd_compositor.plan_layer_split(hidden, [slot])
+    assert plan["split_index"] == 1 and plan["foreground_indexes"] == [], plan
+
+    # Without a visible placeholder the split is unsafe -> flattened fallback.
+    plan = psd_compositor.plan_layer_split([dict(r, visible=(r["index"] != 1)) for r in records], [slot])
+    assert plan["mode"] == "flat_base" and plan["warnings"], plan
+    assert psd_compositor.plan_layer_split(records, [])["mode"] == "flat_base"
+
+    # Unsupported features are reported; hidden ones are not.
+    warnings = psd_compositor.layer_warnings(
+        [
+            _layer_record(0, [0, 0, 100, 100], kind="levels"),
+            _layer_record(1, [0, 0, 100, 100], blend="MULTIPLY"),
+            _layer_record(2, [0, 0, 100, 100], effects=True),
+            _layer_record(3, [0, 0, 100, 100], kind="type"),
+            _layer_record(4, [0, 0, 100, 100], kind="smartobject"),
+            _layer_record(5, [0, 0, 100, 100], kind="levels", visible=False),
+        ]
+    )
+    text = " ".join(warnings)
+    assert "levels" in text and "MULTIPLY" in text and "effects" in text, warnings
+    assert "Text layer" in text and "Smart Object" in text, warnings
+    assert "Layer 5" not in text, warnings
+
+    # Flattened PSDs fall back to flat_base with a clear warning.
+    with tempfile.TemporaryDirectory() as td:
+        from PIL import Image
+        from psd_tools import PSDImage
+
+        flat_path = Path(td) / "flat.psd"
+        PSDImage.frompil(Image.new("RGB", (600, 200), (10, 120, 200))).save(flat_path)
+        plan = psd_compositor.build_layer_plan(flat_path, slots=[slot], cache_dir=td)
+        assert plan["mode"] == "flat_base", plan
+        assert plan["background_image"] is None
+        assert any("flatten" in w.lower() or "no layers" in w.lower() for w in plan["warnings"]), plan
+
+
+def _color_close(pixel, expected, tolerance=25):
+    return all(abs(int(a) - int(b)) <= tolerance for a, b in zip(pixel[:3], expected))
+
+
+def check_exporter_layer_order():
+    from PIL import Image, ImageDraw
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        template = root / "fake.psd"
+        template.write_bytes(b"fake")
+
+        # Slot [1000,1000,2000,1000] maps to [100,100,200,100] on a 1080x360 overlay.
+        background = Image.new("RGBA", (1080, 360), (220, 20, 20, 255))
+        foreground = Image.new("RGBA", (1080, 360), (0, 0, 0, 0))
+        ImageDraw.Draw(foreground).rectangle([100, 100, 199, 199], fill=(20, 20, 220, 255))
+        bg_path = root / "bg.png"
+        fg_path = root / "fg.png"
+        background.save(bg_path)
+        foreground.save(fg_path)
+        photo = root / "photo.png"
+        Image.new("RGB", (900, 900), (20, 200, 20)).save(photo)
+
+        original = psd_compositor.build_layer_plan
+        psd_compositor.build_layer_plan = lambda *args, **kwargs: {
+            "mode": "layered",
+            "background_image": str(bg_path),
+            "foreground_image": str(fg_path),
+            "warnings": [],
+        }
+        try:
+            out = exporter.render_12x36_sheet(
+                str(template),
+                [{"photo_path": str(photo), "box": [1000, 1000, 2000, 1000]}],
+                str(root / "out.jpg"),
+                quality=95,
+            )
+        finally:
+            psd_compositor.build_layer_plan = original
+
+        with Image.open(out) as image:
+            assert image.size == (10800, 3600), image.size
+            assert tuple(round(v) for v in image.info.get("dpi", (0, 0))) == (300, 300), image.info.get("dpi")
+            rgb = image.convert("RGB")
+            covered = rgb.getpixel((1200, 1500))   # foreground over the photo
+            photo_px = rgb.getpixel((2500, 1500))  # photo, no foreground
+            outside = rgb.getpixel((500, 500))     # background only
+        assert _color_close(covered, (20, 20, 220)), covered
+        assert _color_close(photo_px, (20, 200, 20)), photo_px
+        assert _color_close(outside, (220, 20, 20)), outside
 
 
 def check_exporter():
@@ -339,6 +459,8 @@ if __name__ == "__main__":
     check("project_io", check_project_io)
     check("slot_detector", check_slot_detector)
     check("slot_overrides", check_slot_overrides)
+    check("psd_compositor", check_psd_compositor)
+    check("exporter layer order", check_exporter_layer_order)
     check("exporter", check_exporter)
     check("auto_album", check_auto_album)
     check("auto_album matching", check_auto_album_matching)

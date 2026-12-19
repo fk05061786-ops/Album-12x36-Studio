@@ -515,7 +515,21 @@ class MainWindow(QMainWindow):
             message += " [manual layout]"
         if not slots:
             message += " - no placeholder detected, template art shown without slots"
-        self.statusBar().showMessage(message, 5000)
+        if Path(path).suffix.lower() == ".psd":
+            try:
+                from src.core.psd_compositor import inspect_psd_layers
+
+                psd_warnings = inspect_psd_layers(path).get("warnings") or []
+            except Exception:
+                psd_warnings = []
+            if psd_warnings:
+                message += f" - {len(psd_warnings)} PSD warning(s)"
+                self.canvas.setToolTip("\n".join(psd_warnings))
+            else:
+                self.canvas.setToolTip("")
+        else:
+            self.canvas.setToolTip("")
+        self.statusBar().showMessage(message, 6000)
 
     def choose_photo_folder(self) -> None:
         start = self.prefs.get("last_photo_dir") or ""

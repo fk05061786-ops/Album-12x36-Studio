@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Callable
 
@@ -8,6 +9,8 @@ from src.core.photo_manager import open_photo
 SHEET_WIDTH_PX = 10800   # 36 inches * 300 DPI
 SHEET_HEIGHT_PX = 3600   # 12 inches * 300 DPI
 MAX_ZOOM = 4.0
+
+logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[int, int, str], None]
 
@@ -60,21 +63,53 @@ def _fit_placement(img, box, zoom: float, pan_x: float, pan_y: float, rotation: 
     return fitted, (x, y), (x, y, w, h)
 
 
-def _apply_template(canvas, template_path: str | Path, Image) -> None:
+def _paste_overlay(canvas, image, Image) -> None:
+    overlay = image.convert("RGBA").resize((canvas.width, canvas.height), Image.Resampling.LANCZOS)
+    canvas.paste(overlay, (0, 0), mask=overlay)
+
+
+def _apply_template(canvas, template_path: str | Path, Image) -> Any | None:
+    """Paste the template base under the photos.
+
+    Returns a foreground overlay (RGBA, canvas-sized) that must be pasted above
+    the photos, or None when there is nothing above the photo zone.
+    """
     tpl_path = Path(template_path)
     if not template_path or not tpl_path.exists():
-        return
+        return None
 
     suffix = tpl_path.suffix.lower()
     if suffix in {".png", ".jpg", ".jpeg"}:
         with Image.open(tpl_path) as tpl:
-            overlay = tpl.convert("RGBA").resize(
-                (canvas.width, canvas.height), Image.Resampling.LANCZOS
-            )
-            canvas.paste(overlay, (0, 0), mask=overlay)
-        return
+            _paste_overlay(canvas, tpl.copy(), Image)
+        return None
 
     if suffix == ".psd":
+        try:
+            from src.core import psd_compositor
+        except ImportError as exc:
+            raise RuntimeError(
+                "psd-tools is required to composite .psd templates. Install it "
+                "on Windows with: pip install -r requirements.txt"
+            ) from exc
+
+        plan = None
+        try:
+            plan = psd_compositor.build_layer_plan(tpl_path)
+        except Exception as exc:  # a bad PSD must never abort the export
+            logger.warning("PSD layer plan failed for %s: %s", tpl_path, exc)
+        if plan and plan.get("mode") == "layered" and plan.get("background_image"):
+            with Image.open(plan["background_image"]) as background:
+                _paste_overlay(canvas, background.copy(), Image)
+            foreground_path = plan.get("foreground_image")
+            if foreground_path and Path(foreground_path).is_file():
+                with Image.open(foreground_path) as foreground:
+                    return foreground.convert("RGBA").resize(
+                        (canvas.width, canvas.height), Image.Resampling.LANCZOS
+                    )
+            return None
+
+        # Fallback (flattened or inseparable PSD): composite under the photos.
         try:
             from psd_tools import PSDImage
         except ImportError as exc:
@@ -91,12 +126,9 @@ def _apply_template(canvas, template_path: str | Path, Image) -> None:
                 composite = psd.composite(force=True)
             except Exception:
                 composite = None
-        if composite is None:
-            return
-        overlay = composite.convert("RGBA").resize(
-            (canvas.width, canvas.height), Image.Resampling.LANCZOS
-        )
-        canvas.paste(overlay, (0, 0), mask=overlay)
+        if composite is not None:
+            _paste_overlay(canvas, composite, Image)
+    return None
 
 
 def render_12x36_sheet(
@@ -108,8 +140,8 @@ def render_12x36_sheet(
     Image, ImageOps = _load_pil()
     canvas = Image.new("RGB", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), (255, 255, 255))
 
-    # Template artwork is the base layer; photos are pasted on top of it.
-    _apply_template(canvas, template_path, Image)
+    # Template artwork is the base layer; photos go between base and foreground.
+    foreground = _apply_template(canvas, template_path, Image)
 
     for item in photo_placements:
         photo_path = item.get("photo_path") or item.get("path")
@@ -130,6 +162,10 @@ def render_12x36_sheet(
             if fitted is not None:
                 photo, (px, py), _ = fitted
                 canvas.paste(photo, (px, py))
+
+    if foreground is not None:
+        # Frames, borders, text and ornaments sit above the client photos.
+        canvas.paste(foreground, (0, 0), mask=foreground)
 
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -159,8 +195,8 @@ def export_project_sheets(
             progress_callback(index, total, str(out_path))
         Image, ImageOps = _load_pil()
         canvas = Image.new("RGB", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), (255, 255, 255))
-        # Template artwork is the base layer; photos are pasted on top of it.
-        _apply_template(canvas, template_path or "", Image)
+        # Template artwork is the base layer; photos go between base and foreground.
+        foreground = _apply_template(canvas, template_path or "", Image)
         for item in placements:
             photo_path = item.get("photo_path") or item.get("path")
             box = item.get("box")
@@ -180,6 +216,8 @@ def export_project_sheets(
                 if fitted is not None:
                     photo, (px, py), _ = fitted
                     canvas.paste(photo, (px, py))
+        if foreground is not None:
+            canvas.paste(foreground, (0, 0), mask=foreground)
         out_path.parent.mkdir(parents=True, exist_ok=True)
         q = max(70, min(100, int(quality or 95)))
         canvas.save(out_path, "JPEG", quality=q, dpi=(300, 300))

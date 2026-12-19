@@ -171,6 +171,12 @@ class CanvasView(QGraphicsView):
         self._sheet_item.setZValue(-10)
         self._scene.addItem(self._sheet_item)
 
+        # Foreground overlay of a layered PSD: above photos, below slot handles.
+        self._foreground_item = QGraphicsPixmapItem()
+        self._foreground_item.setZValue(5)
+        self._foreground_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        self._scene.addItem(self._foreground_item)
+
         self._slots: list[SlotRectItem] = []
         self._photo_items: dict[int, QGraphicsPixmapItem] = {}
         self._slot_placements: dict[int, dict] = {}
@@ -275,13 +281,27 @@ class CanvasView(QGraphicsView):
 
     def set_template(self, image_path: str) -> None:
         preview_path = ""
+        foreground_path = ""
         if image_path:
             try:
-                preview_path = template_preview(image_path)
+                if Path(image_path).suffix.lower() == ".psd":
+                    # Use split background/foreground previews when they are cached;
+                    # the split is rendered by the exporter (full-size composites).
+                    from src.core.psd_compositor import cached_layer_previews
+
+                    previews = cached_layer_previews(image_path)
+                    if previews:
+                        preview_path = previews["background_preview"]
+                        foreground_path = previews["foreground_preview"]
+                    else:
+                        preview_path = template_preview(image_path)
+                else:
+                    preview_path = template_preview(image_path)
             except Exception:
                 # Never leave a stale template on screen when rendering fails.
                 preview_path = "" if Path(image_path).suffix.lower() == ".psd" else image_path
 
+        self._set_foreground(foreground_path)
         pixmap = QPixmap(preview_path) if preview_path else QPixmap()
         if pixmap.isNull():
             self._sheet_item.setPixmap(QPixmap())
@@ -292,6 +312,19 @@ class CanvasView(QGraphicsView):
         # Map the preview onto the full sheet without allocating a 10800x3600 pixmap.
         self._sheet_item.setPixmap(pixmap)
         self._sheet_item.setTransform(
+            QTransform.fromScale(
+                SHEET_WIDTH_PX / max(1, pixmap.width()),
+                SHEET_HEIGHT_PX / max(1, pixmap.height()),
+            )
+        )
+
+    def _set_foreground(self, image_path: str) -> None:
+        pixmap = QPixmap(image_path) if image_path else QPixmap()
+        self._foreground_item.setPixmap(pixmap)
+        if pixmap.isNull():
+            self._foreground_item.setTransform(QTransform())
+            return
+        self._foreground_item.setTransform(
             QTransform.fromScale(
                 SHEET_WIDTH_PX / max(1, pixmap.width()),
                 SHEET_HEIGHT_PX / max(1, pixmap.height()),

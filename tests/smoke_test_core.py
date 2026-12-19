@@ -159,6 +159,65 @@ def check_auto_album_batch_selection():
     assert len(profile["aspects"]) == 8
 
 
+def check_auto_album_psd_first():
+    portrait_slots = [[i * 1350, 0, 1350, 1800] for i in range(8)]
+    landscape_slots = [[i * 1350, 0, 1350, 900] for i in range(8)]
+    mixed_slots = [[0, 0, 1350, 1800]] + [[i * 1350, 0, 1350, 900] for i in range(1, 8)]
+    small_psd_slots = [[i * 2700, 0, 2700, 1800] for i in range(4)]
+
+    def detector(path):
+        name = Path(path).name
+        if name == "portrait.psd":
+            return portrait_slots
+        if name == "small.psd":
+            return small_psd_slots
+        if name == "empty.psd":
+            return []
+        if name == "b.psd":
+            return mixed_slots
+        return landscape_slots
+
+    landscape_batch = [
+        {"id": f"l{i}", "path": f"/tmp/l{i}.jpg", "width": 6000, "height": 4000} for i in range(8)
+    ]
+
+    # PSD-first: a covering PSD wins even when the JPG fits the batch better.
+    spreads = auto_album.build_album_spreads(
+        [{"path": "/tmp/match.jpg"}, {"path": "/tmp/portrait.psd"}],
+        landscape_batch,
+        slot_detector_fn=detector,
+        spread_count=1,
+        target_slots=8,
+    )
+    assert spreads[0]["template_path"] == "/tmp/portrait.psd", spreads[0]["template_path"]
+
+    # PSD reuse: the well-fitting PSD repeats across sheets instead of switching.
+    big_batch = [
+        {"id": f"l{i}", "path": f"/tmp/l{i}.jpg", "width": 6000, "height": 4000} for i in range(16)
+    ]
+    spreads = auto_album.build_album_spreads(
+        [{"path": "/tmp/a.psd"}, {"path": "/tmp/b.psd"}],
+        big_batch,
+        slot_detector_fn=detector,
+        spread_count=2,
+        target_slots=8,
+    )
+    assert [s["template_path"] for s in spreads] == ["/tmp/a.psd", "/tmp/a.psd"], [
+        s["template_path"] for s in spreads
+    ]
+
+    # Fallback: JPG is used when the PSD cannot cover the batch or has no slots.
+    for psd_path in ("/tmp/small.psd", "/tmp/empty.psd"):
+        spreads = auto_album.build_album_spreads(
+            [{"path": "/tmp/match.jpg"}, {"path": psd_path}],
+            landscape_batch,
+            slot_detector_fn=detector,
+            spread_count=1,
+            target_slots=8,
+        )
+        assert spreads[0]["template_path"] == "/tmp/match.jpg", (psd_path, spreads[0]["template_path"])
+
+
 if __name__ == "__main__":
     check("no PySide6 at import", check_no_pyside)
     check("template_loader", check_template_loader)
@@ -169,4 +228,5 @@ if __name__ == "__main__":
     check("auto_album", check_auto_album)
     check("auto_album matching", check_auto_album_matching)
     check("auto_album batch selection", check_auto_album_batch_selection)
+    check("auto_album PSD-first", check_auto_album_psd_first)
     print("ALL_CORE_SMOKE_TESTS_PASSED")

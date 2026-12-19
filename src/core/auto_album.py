@@ -12,9 +12,10 @@ Placement = dict[str, Any]
 ORIENTATION_TOLERANCE = 1.05
 # Penalty used when a photo or slot has no usable dimensions.
 UNKNOWN_RATIO_PENALTY = 0.35
-# Penalty for reusing a template inside one build (variety preference). Large enough
-# to prefer an unused template unless the repeated one fits clearly better.
-TEMPLATE_REUSE_PENALTY = 3.0
+# Reuse penalties: PSD layouts may repeat when they fit the batch better than a
+# JPG/PNG alternative; non-PSD templates keep a stronger variety preference.
+REUSE_PENALTY_PSD = 0.5
+REUSE_PENALTY_OTHER = 3.0
 # Default photo window used to choose a template for the next sheet.
 DEFAULT_TARGET_SLOTS = 8
 
@@ -217,6 +218,28 @@ def _aspect_fit(slot_aspects: list[float], window_photos: list[dict[str, Any]]) 
     return total / paired if paired else 0.0
 
 
+def _is_psd(template: dict[str, Any]) -> bool:
+    return Path(template["path"]).suffix.lower() == ".psd"
+
+
+def _fit_score(
+    profile: dict[str, Any],
+    window_photos: list[dict[str, Any]],
+    window_portrait: int,
+    window_landscape: int,
+) -> float:
+    """Slot-count closeness + P/L count match + aspect-ratio fit for one template."""
+    if not profile["slot_count"]:
+        # Unknown layout: only use it when nothing better exists.
+        return float(len(window_photos))
+    count_penalty = abs(profile["slot_count"] - len(window_photos))
+    orientation_penalty = abs(profile["portrait"] - window_portrait) + abs(
+        profile["landscape"] - window_landscape
+    )
+    aspect_penalty = _aspect_fit(profile["aspects"], window_photos)
+    return count_penalty + orientation_penalty + aspect_penalty * 2.0
+
+
 def _select_template(
     templates: list[dict[str, Any]],
     profiles: dict[str, dict[str, Any]],
@@ -225,8 +248,10 @@ def _select_template(
 ) -> int:
     """Pick the template that best fits the next photo window.
 
-    Score = slot-count closeness + portrait/landscape count match + aspect fit,
-    plus a soft penalty for templates already used in this build.
+    PSD-first: when any PSD has usable slots and can cover the batch, only PSDs are
+    considered. JPG/PNG templates are used only when no PSD covers the batch or no
+    PSD has usable slots. Within the pool, fit (slot count, P/L mix, aspect ratios)
+    is scored first and reuse is a small penalty for PSDs, a larger one otherwise.
     """
     if not window_photos:
         return min(range(len(templates)), key=lambda i: (use_counts.get(templates[i]["path"], 0), i))
@@ -234,29 +259,32 @@ def _select_template(
     window_portrait = sum(1 for p in window_photos if p["orientation"] == "portrait")
     window_landscape = sum(1 for p in window_photos if p["orientation"] == "landscape")
 
+    psd_indexes = [
+        index
+        for index, template in enumerate(templates)
+        if _is_psd(template) and (profiles.get(template["path"]) or {}).get("slot_count", 0) > 0
+    ]
+    pool: list[int] = []
+    if psd_indexes:
+        # A PSD "covers" the batch when it has at least as many slots as the window.
+        pool = [
+            index
+            for index in psd_indexes
+            if profiles[templates[index]["path"]]["slot_count"] >= len(window_photos)
+        ]
+    if not pool:
+        pool = list(range(len(templates)))
+
     def score(index: int) -> tuple[float, int]:
         template = templates[index]
         profile = profiles.get(template["path"]) or profile_template([])
-        if profile["slot_count"]:
-            count_penalty = abs(profile["slot_count"] - len(window_photos))
-            orientation_penalty = abs(profile["portrait"] - window_portrait) + abs(
-                profile["landscape"] - window_landscape
-            )
-            aspect_penalty = _aspect_fit(profile["aspects"], window_photos)
-        else:
-            # Unknown layout: only use it when nothing better exists.
-            count_penalty = len(window_photos)
-            orientation_penalty = 0.0
-            aspect_penalty = 0.0
-        total = (
-            count_penalty
-            + orientation_penalty
-            + aspect_penalty * 2.0
-            + (TEMPLATE_REUSE_PENALTY if use_counts.get(template["path"], 0) else 0.0)
-        )
+        total = _fit_score(profile, window_photos, window_portrait, window_landscape)
+        reuse_penalty = REUSE_PENALTY_PSD if _is_psd(template) else REUSE_PENALTY_OTHER
+        if use_counts.get(template["path"], 0):
+            total += reuse_penalty
         return total, index
 
-    return min(range(len(templates)), key=score)
+    return min(pool, key=score)
 
 
 def _typical_slot_count(counts: list[int]) -> int:

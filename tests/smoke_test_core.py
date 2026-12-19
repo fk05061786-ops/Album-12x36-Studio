@@ -71,6 +71,54 @@ def check_auto_album():
     assert spreads[0]["placements"][0]["slot_index"] == 0
 
 
+def check_auto_album_matching():
+    photos = [
+        {
+            "id": f"p{i}",
+            "path": f"/tmp/p{i}.jpg",
+            "width": 4000 if i % 2 else 6000,
+            "height": 6000 if i % 2 else 4000,
+        }
+        for i in range(24)
+    ]
+    eight_slots = [
+        [0, 0, 2700, 1800],
+        [2700, 0, 2700, 1800],
+        [5400, 0, 2700, 1800],
+        [8100, 0, 2700, 1800],
+        [0, 1800, 1350, 1800],
+        [1350, 1800, 1350, 1800],
+        [2700, 1800, 1350, 1800],
+        [4050, 1800, 1350, 1800],
+    ]
+    templates = [{"name": f"T{i}", "path": f"/tmp/t{i}.psd"} for i in range(3)]
+
+    spreads = auto_album.build_album_spreads(
+        templates, photos, slot_detector_fn=lambda _p: eight_slots, spread_count=3
+    )
+    assert len(spreads) == 3
+    placed = [p["photo_id"] for spread in spreads for p in spread["placements"]]
+    assert len(placed) == 24 and len(set(placed)) == 24
+    assert sum(spread["auto_build"]["orientation_matches"] for spread in spreads) == 24
+    assert all(spread["auto_build"]["slot_count"] == 8 for spread in spreads)
+
+    # A template with fewer slots than expected must add sheets, not drop photos.
+    def mixed(path):
+        return eight_slots if path.endswith("t0.psd") else eight_slots[:4]
+
+    # The shortfall warning is expected here; keep the smoke output clean.
+    import logging
+
+    logging.disable(logging.WARNING)
+    try:
+        spreads = auto_album.build_album_spreads(templates, photos, slot_detector_fn=mixed, spread_count=3)
+    finally:
+        logging.disable(logging.NOTSET)
+    placed = [p["photo_id"] for spread in spreads for p in spread["placements"]]
+    assert len(spreads) > 3
+    assert len(set(placed)) == 24
+
+
 if __name__ == "__main__":
     check("no PySide6 at import", check_no_pyside)
     check("template_loader", check_template_loader)
@@ -79,4 +127,5 @@ if __name__ == "__main__":
     check("slot_detector", check_slot_detector)
     check("exporter", check_exporter)
     check("auto_album", check_auto_album)
+    check("auto_album matching", check_auto_album_matching)
     print("ALL_CORE_SMOKE_TESTS_PASSED")

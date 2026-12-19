@@ -872,9 +872,10 @@ class MainWindow(QMainWindow):
 
         def _slot_detector(path: str) -> list[list[int]]:
             try:
-                return detect_slots(path, expected_count=4)
+                # Detect every slot the template exposes; do not truncate to a grid size.
+                return detect_slots(path)
             except Exception:
-                return detect_slots("", expected_count=4)
+                return []
 
         # Prefer true 12x36 templates so exported sheets are not distorted.
         usable = [t for t in self.templates if t.get("is_12x36")] or self.templates
@@ -891,7 +892,13 @@ class MainWindow(QMainWindow):
         self._refresh_spread_strip()
         self._select_spread(0)
         self._refresh_photo_list()
-        self.statusBar().showMessage(f"Auto-built {len(spreads)} sheets", 5000)
+
+        slot_counts = [int((s.get("auto_build") or {}).get("slot_count", 0)) for s in spreads]
+        short_sheets = sum(1 for s in spreads if (s.get("auto_build") or {}).get("slot_shortfall"))
+        message = f"Auto-built {len(spreads)} sheets - slots per sheet: {slot_counts}"
+        if short_sheets:
+            message += f" - {short_sheets} sheet(s) had fewer slots than expected; extra sheets were added"
+        self.statusBar().showMessage(message, 10000)
 
 
 __all__ = ["MainWindow"]

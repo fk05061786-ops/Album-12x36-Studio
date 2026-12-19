@@ -31,11 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-<<<<<<< HEAD
-from src.core.auto_album import build_album_spreads, plan_sheet_count
-=======
-from src.core.auto_album import SMART_CROP_ZOOM, build_album_spreads
->>>>>>> 2b0be6f (Part 3: Add smart face-aware cropping and align preview crop math)
+from src.core.auto_album import SMART_CROP_ZOOM, build_album_spreads, plan_sheet_count
 from src.core.exporter import export_project_sheets, render_12x36_sheet
 from src.core.photo_manager import scan_photos
 from src.core.smart_crop import compute_smart_crop_pan, detect_faces, open_photo

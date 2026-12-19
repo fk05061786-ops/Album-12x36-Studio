@@ -525,39 +525,25 @@ class CanvasView(QGraphicsView):
                 QTransform().rotate(rotation),
                 Qt.TransformationMode.SmoothTransformation,
             )
-<<<<<<< HEAD
-        # Fit to zoomed size then crop by pan (centred, same as the exporter).
-        target_w = max(1, int(rect.width() * zoom))
-        target_h = max(1, int(rect.height() * zoom))
-=======
         # Fit to zoomed size, center-crop to it, then crop the slot by pan.
         slot_w = max(1, int(round(rect.width())))
         slot_h = max(1, int(round(rect.height())))
         target_w = max(slot_w, int(round(slot_w * zoom)))
         target_h = max(slot_h, int(round(slot_h * zoom)))
->>>>>>> 2b0be6f (Part 3: Add smart face-aware cropping and align preview crop math)
         fitted = base.scaled(
             target_w,
             target_h,
             Qt.AspectRatioMode.KeepAspectRatioByExpanding,
             Qt.TransformationMode.SmoothTransformation,
         )
-<<<<<<< HEAD
-        max_x = max(0, fitted.width() - int(rect.width()))
-        max_y = max(0, fitted.height() - int(rect.height()))
-        left = int(round(max(0.0, min(float(max_x), max_x / 2 + pan_x))))
-        top = int(round(max(0.0, min(float(max_y), max_y / 2 + pan_y))))
-        cropped = fitted.copy(left, top, int(rect.width()), int(rect.height()))
-=======
         crop_x = max(0, (fitted.width() - target_w) // 2)
         crop_y = max(0, (fitted.height() - target_h) // 2)
         fitted = fitted.copy(crop_x, crop_y, target_w, target_h)
         max_x = target_w - slot_w
         max_y = target_h - slot_h
-        left = int(round(min(max(0.0, pan_x), max_x)))
-        top = int(round(min(max(0.0, pan_y), max_y)))
+        left = int(round(max(0.0, min(float(max_x), pan_x))))
+        top = int(round(max(0.0, min(float(max_y), pan_y))))
         cropped = fitted.copy(left, top, slot_w, slot_h)
->>>>>>> 2b0be6f (Part 3: Add smart face-aware cropping and align preview crop math)
 
         item = QGraphicsPixmapItem(cropped)
         item.setPos(rect.x(), rect.y())

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 from pathlib import Path
 from typing import Any
 
@@ -105,8 +106,15 @@ def _resample_lanczos():
 
 
 def _iter_template_files(root: Path, recursive: bool) -> list[Path]:
-    candidates = root.rglob("*") if recursive else root.iterdir()
-    files = [p for p in candidates if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS]
+    files: list[Path] = []
+    if recursive:
+        # os.walk + onerror keeps the scan alive when a subfolder is unreadable,
+        # where Path.rglob would abort the whole folder with PermissionError.
+        for dirpath, _dirnames, filenames in os.walk(root, onerror=lambda _exc: None):
+            base = Path(dirpath)
+            files.extend(base / name for name in filenames if Path(name).suffix.lower() in SUPPORTED_EXTENSIONS)
+    else:
+        files = [p for p in root.iterdir() if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS]
     return sorted(files, key=lambda p: str(p.relative_to(root)).lower())
 
 

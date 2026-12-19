@@ -138,7 +138,7 @@ class MainWindow(QMainWindow):
         left_layout.setContentsMargins(8, 8, 8, 8)
         left_layout.setSpacing(6)
         left_layout.addLayout(self._folder_row("Template Folder", self.choose_template_folder))
-        left_layout.addWidget(QLabel("Templates (12x36)"))
+        left_layout.addWidget(QLabel("Templates"))
 
         filter_row = QHBoxLayout()
         filter_row.setSpacing(6)
@@ -146,7 +146,7 @@ class MainWindow(QMainWindow):
         self.template_search.setPlaceholderText("Search templates...")
         self.template_search.textChanged.connect(self._refresh_template_list)
         self.template_filter = QComboBox()
-        self.template_filter.addItems(["All", "PSD", "PNG"])
+        self.template_filter.addItems(["All", "PSD", "PNG", "12x36"])
         self.template_filter.currentTextChanged.connect(self._refresh_template_list)
         filter_row.addWidget(self.template_search, 1)
         filter_row.addWidget(self.template_filter)
@@ -373,7 +373,9 @@ class MainWindow(QMainWindow):
 
     def load_templates(self, folder: str) -> None:
         try:
-            self.templates = scan_templates(folder, recursive=True)
+            # Show every supported file; non-12x36 templates are marked in the list
+            # instead of being silently dropped by the loader's ratio filter.
+            self.templates = scan_templates(folder, recursive=True, only_12x36=False)
         except Exception as exc:
             self.templates = []
             self._refresh_template_list()
@@ -382,7 +384,8 @@ class MainWindow(QMainWindow):
             return
         self._refresh_template_list()
         bad = [t for t in self.templates if t.get("error")]
-        msg = f"Loaded {len(self.templates)} templates"
+        ready = sum(1 for t in self.templates if t.get("is_12x36"))
+        msg = f"Loaded {len(self.templates)} templates ({ready} at 12x36)"
         if bad:
             msg += f" ({len(bad)} with warnings)"
         self.statusBar().showMessage(msg, 5000)
@@ -399,6 +402,8 @@ class MainWindow(QMainWindow):
                 continue
             if mode == "PNG" and fmt != "png":
                 continue
+            if mode == "12X36" and not item.get("is_12x36"):
+                continue
             if query and query not in name.lower() and query not in Path(path).name.lower():
                 continue
             out.append(item)
@@ -411,14 +416,22 @@ class MainWindow(QMainWindow):
             name = str(item.get("name") or Path(path).name)
             thumb = str(item.get("thumbnail") or "")
             icon = QIcon(thumb) if thumb and Path(thumb).exists() else QIcon()
+            width, height = item.get("width"), item.get("height")
+            dims = f"{width}x{height}" if width and height else "unknown size"
+            if not item.get("is_12x36"):
+                name = f"{name}  (non-12x36)"
             list_item = QListWidgetItem(icon, name)
             list_item.setData(Qt.ItemDataRole.UserRole, item)
             err = str(item.get("error") or "").strip()
+            tip = f"{name}\n{path}\n{str(item.get('format') or '').upper()} {dims}"
+            if item.get("is_12x36"):
+                tip += "\n12x36 ready"
+            else:
+                tip += "\nNot 12x36 - will be scaled to 10800x3600 on export"
             if err:
                 list_item.setText(f"⚠ {name}")
-                list_item.setToolTip(f"{name}\nWarning: {err}")
-            else:
-                list_item.setToolTip(path)
+                tip += f"\nWarning: {err}"
+            list_item.setToolTip(tip)
             self.template_list.addItem(list_item)
 
     def _on_template_selected(self, item: QListWidgetItem) -> None:
@@ -863,8 +876,11 @@ class MainWindow(QMainWindow):
             except Exception:
                 return detect_slots("", expected_count=4)
 
+        # Prefer true 12x36 templates so exported sheets are not distorted.
+        usable = [t for t in self.templates if t.get("is_12x36")] or self.templates
+
         try:
-            spreads = build_album_spreads(self.templates, self.photos, slot_detector_fn=_slot_detector, spread_count=len(self.templates))
+            spreads = build_album_spreads(usable, self.photos, slot_detector_fn=_slot_detector, spread_count=len(usable))
         except Exception as exc:
             QMessageBox.critical(self, "Auto-Build Failed", str(exc))
             return

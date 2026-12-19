@@ -137,6 +137,15 @@ def _normalize_photos(photos: list[Any]) -> list[dict[str, Any]]:
             height = int(height) if height is not None else None
         except Exception:
             height = None
+        if width is None or height is None:
+            # No dimensions from the scanner: read EXIF-oriented size from the file.
+            try:
+                from src.core.photo_manager import open_photo
+
+                with open_photo(path) as img:
+                    width, height = img.size
+            except Exception:
+                pass
         normalized.append(
             {
                 "id": str(item.get("id") or f"photo-{idx}"),

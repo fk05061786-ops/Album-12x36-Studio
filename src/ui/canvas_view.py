@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QAction, QBrush, QColor, QPen, QPixmap, QTransform
+from PySide6.QtGui import QAction, QBrush, QColor, QImage, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsLineItem,
@@ -14,11 +14,32 @@ from PySide6.QtWidgets import (
     QMenu,
 )
 
-from src.core.exporter import SHEET_HEIGHT_PX, SHEET_WIDTH_PX
+from src.core.exporter import MAX_ZOOM, SHEET_HEIGHT_PX, SHEET_WIDTH_PX
 from src.core.template_loader import template_preview
 
 # Safe margin: 0.25 inch inside trim at 300 DPI.
 SAFE_MARGIN_PX = 75
+
+
+def _pixmap_from_photo(path: str) -> QPixmap:
+    """Load a photo with EXIF orientation applied (QPixmap alone ignores EXIF)."""
+    try:
+        from src.core.photo_manager import open_photo
+
+        with open_photo(path) as img:
+            rgba = img.convert("RGBA")
+            data = rgba.tobytes("raw", "RGBA")
+            image = QImage(
+                data,
+                rgba.width,
+                rgba.height,
+                rgba.width * 4,
+                QImage.Format.Format_RGBA8888,
+            )
+            # copy() detaches from the Python bytes buffer before it is freed.
+            return QPixmap.fromImage(image.copy())
+    except Exception:
+        return QPixmap(path)
 
 
 class SlotRectItem(QGraphicsRectItem):
@@ -203,7 +224,7 @@ class CanvasView(QGraphicsView):
     def set_photo_in_slot(self, slot_index: int, image_path: str, placement: dict | None = None) -> None:
         if not 0 <= slot_index < len(self._slots):
             return
-        pixmap = QPixmap(image_path)
+        pixmap = _pixmap_from_photo(image_path)
         if pixmap.isNull():
             return
         old = self._photo_items.get(slot_index)
@@ -212,20 +233,19 @@ class CanvasView(QGraphicsView):
 
         rect = self._slots[slot_index].rect()
         placement_data = dict(placement or {})
-        zoom = max(1.0, float(placement_data.get("zoom", 1.0) or 1.0))
+        zoom = max(1.0, min(MAX_ZOOM, float(placement_data.get("zoom", 1.0) or 1.0)))
         pan_x = float(placement_data.get("pan_x", 0.0) or 0.0)
         pan_y = float(placement_data.get("pan_y", 0.0) or 0.0)
-        rotation = float(placement_data.get("rotation", 0.0) or 0.0)
+        rotation = float(placement_data.get("rotation", 0.0) or 0.0) % 360.0
 
         # Render a slot-sized preview that reflects zoom/pan/rotation.
         base = pixmap
         if rotation:
             base = base.transformed(
-                # QTransform rotation via QPixmap.transformed is simple; avoid extra import.
-                __import__("PySide6.QtGui", fromlist=["QTransform"]).QTransform().rotate(rotation),
+                QTransform().rotate(rotation),
                 Qt.TransformationMode.SmoothTransformation,
             )
-        # Fit to zoomed size then crop by pan.
+        # Fit to zoomed size then crop by pan (centred, same as the exporter).
         target_w = max(1, int(rect.width() * zoom))
         target_h = max(1, int(rect.height() * zoom))
         fitted = base.scaled(
@@ -236,8 +256,8 @@ class CanvasView(QGraphicsView):
         )
         max_x = max(0, fitted.width() - int(rect.width()))
         max_y = max(0, fitted.height() - int(rect.height()))
-        left = int(min(max(0.0, pan_x), max_x))
-        top = int(min(max(0.0, pan_y), max_y))
+        left = int(round(max(0.0, min(float(max_x), max_x / 2 + pan_x))))
+        top = int(round(max(0.0, min(float(max_y), max_y / 2 + pan_y))))
         cropped = fitted.copy(left, top, int(rect.width()), int(rect.height()))
 
         item = QGraphicsPixmapItem(cropped)

@@ -3,8 +3,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
+from src.core.photo_manager import open_photo
+
 SHEET_WIDTH_PX = 10800   # 36 inches * 300 DPI
 SHEET_HEIGHT_PX = 3600   # 12 inches * 300 DPI
+MAX_ZOOM = 4.0
 
 ProgressCallback = Callable[[int, int, str], None]
 
@@ -31,19 +34,27 @@ def _fit_placement(img, box, zoom: float, pan_x: float, pan_y: float, rotation: 
         return None
 
     fitted = img
+    rotation = float(rotation or 0.0) % 360.0
+    # Snap near-quarter turns so upright portraits are never sheared sideways.
+    quarter = round(rotation / 90.0)
+    if abs(rotation - quarter * 90.0) < 1.0:
+        rotation = (quarter * 90.0) % 360.0
     if rotation:
-        fitted = fitted.rotate(float(rotation), expand=True, resample=Image.Resampling.BICUBIC)
+        # Negative angle matches the canvas: Qt rotates clockwise, PIL counter-clockwise.
+        fitted = fitted.rotate(-rotation, expand=True, resample=Image.Resampling.BICUBIC)
     fitted = ImageOps.fit(fitted.convert("RGB"), (w, h), method=Image.Resampling.LANCZOS)
 
-    zoom_factor = max(1.0, float(zoom or 1.0))
-    pan_x_val = max(0.0, float(pan_x or 0.0))
-    pan_y_val = max(0.0, float(pan_y or 0.0))
+    zoom_factor = max(1.0, min(MAX_ZOOM, float(zoom or 1.0)))
+    pan_x_val = float(pan_x or 0.0)
+    pan_y_val = float(pan_y or 0.0)
     if zoom_factor > 1.0 or pan_x_val or pan_y_val:
         zw, zh = int(round(w * zoom_factor)), int(round(h * zoom_factor))
         fitted = ImageOps.fit(fitted, (max(w, zw), max(h, zh)), method=Image.Resampling.LANCZOS)
-        # Crop a slot-sized window from the zoomed image using pan offsets.
-        left = int(round(min(max(0.0, pan_x_val), max(0, fitted.width - w))))
-        top = int(round(min(max(0.0, pan_y_val), max(0, fitted.height - h))))
+        # Pan is an offset from the centred crop and is clamped inside the slot.
+        max_x = max(0, fitted.width - w)
+        max_y = max(0, fitted.height - h)
+        left = int(round(max(0.0, min(float(max_x), max_x / 2 + pan_x_val))))
+        top = int(round(max(0.0, min(float(max_y), max_y / 2 + pan_y_val))))
         fitted = fitted.crop((left, top, left + w, top + h))
 
     return fitted, (x, y), (x, y, w, h)
@@ -105,7 +116,7 @@ def render_12x36_sheet(
         box = item.get("box")
         if not photo_path or not box or len(box) != 4:
             continue
-        with Image.open(photo_path) as img:
+        with open_photo(photo_path) as img:
             fitted = _fit_placement(
                 img,
                 box,
@@ -155,7 +166,7 @@ def export_project_sheets(
             box = item.get("box")
             if not photo_path or not box or len(box) != 4:
                 continue
-            with Image.open(photo_path) as img:
+            with open_photo(photo_path) as img:
                 fitted = _fit_placement(
                     img,
                     box,
@@ -179,6 +190,7 @@ def export_project_sheets(
 __all__ = [
     "SHEET_WIDTH_PX",
     "SHEET_HEIGHT_PX",
+    "MAX_ZOOM",
     "render_12x36_sheet",
     "export_project_sheets",
 ]

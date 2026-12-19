@@ -37,7 +37,8 @@ def _iter_photo_files(root: Path, recursive: bool) -> list[Path]:
     )
 
 
-def _open_oriented_image(path: Path):
+def open_photo(path: str | Path):
+    """Open a photo with its EXIF orientation applied. Caller must close the result."""
     from PIL import Image, ImageOps
 
     img = Image.open(path)
@@ -49,6 +50,10 @@ def _open_oriented_image(path: Path):
     if oriented is not img:
         img.close()
     return oriented
+
+
+def _open_oriented_image(path: Path):
+    return open_photo(path)
 
 
 def _make_thumbnail(src: Path, cache_dir: Path, max_size: tuple[int, int]) -> tuple[str | None, int | None, int | None]:
@@ -118,4 +123,4 @@ def scan_photos(
     return photos
 
 
-__all__ = ["scan_photos", "SUPPORTED_EXTENSIONS"]
+__all__ = ["scan_photos", "open_photo", "SUPPORTED_EXTENSIONS"]

@@ -12,8 +12,13 @@ MAX_BOXES = 12
 MAX_ANALYSIS_WIDTH = 1350
 PLACEHOLDER_MIN_FRACTION = 0.003  # of the whole sheet
 PLACEHOLDER_MAX_FRACTION = 0.35
+# A photo field joined to the page border can exceed the component limit; after
+# splitting it into rectangles a single slot may legitimately cover most of a
+# 2-up sheet, so the carved pieces get a wider allowance.
+PLACEHOLDER_MAX_FRACTION_SPLIT = 0.6
 PLACEHOLDER_FILL_RATIO = 0.85  # component pixels / bounding box area
 PLACEHOLDER_DOMINANT_FRACTION = 0.6  # most common colour share inside a placeholder
+MAX_RECTS_PER_COMPONENT = 6
 
 # Layer names that usually mark a photo drop zone in album templates.
 PHOTO_LAYER_HINTS = (
@@ -132,6 +137,109 @@ def _is_strong_color(key: tuple[int, int, int]) -> bool:
     return max(red, green, blue) <= 110 or (max(red, green, blue) - min(red, green, blue)) >= 40
 
 
+def _component_mask(run_rows, union_find: _UnionFind, root: int, bounds: list[int]) -> bytearray:
+    """Binary mask of one connected component inside its bounding box."""
+    left, top, right, bottom = bounds
+    width, height = right - left, bottom - top
+    mask = bytearray(width * height)
+    for y in range(top, bottom):
+        row_offset = (y - top) * width
+        for label, start, end, _key in run_rows[y]:
+            if union_find.find(label) != root:
+                continue
+            start, end = max(start, left), min(end, right)
+            if end > start:
+                mask[row_offset + start - left : row_offset + end - left] = b"\x01" * (end - start)
+    return mask
+
+
+def _largest_rectangle(mask: bytearray, width: int, height: int) -> list[int] | None:
+    """Largest all-ones rectangle in a binary mask (histogram stack, O(w*h))."""
+    heights = [0] * width
+    best_area = 0
+    best = [0, 0, 0, 0]
+    for y in range(height):
+        row = y * width
+        for x in range(width):
+            heights[x] = heights[x] + 1 if mask[row + x] else 0
+        stack: list[int] = []
+        for x in range(width + 1):
+            current = heights[x] if x < width else 0
+            while stack and heights[stack[-1]] >= current:
+                bar_height = heights[stack.pop()]
+                left = stack[-1] + 1 if stack else 0
+                bar_width = x - left
+                area = bar_width * bar_height
+                if area > best_area:
+                    best_area = area
+                    best = [left, y - bar_height + 1, bar_width, bar_height]
+            stack.append(x)
+    return best if best_area else None
+
+
+def _maximal_rectangles(
+    run_rows,
+    union_find: _UnionFind,
+    root: int,
+    bounds: list[int],
+    limit: int,
+) -> list[list[int]]:
+    """Split an oversized component into disjoint maximal rectangles.
+
+    A photo area that shares its colour with the page border forms one huge,
+    non-rectangular component; the largest inscribed rectangles recover the
+    actual photo fields instead of discarding the whole component.
+    """
+    left, top, right, bottom = bounds
+    width, height = right - left, bottom - top
+    if width <= 0 or height <= 0:
+        return []
+    mask = _component_mask(run_rows, union_find, root, bounds)
+    rectangles: list[list[int]] = []
+    for _ in range(max(1, limit)):
+        rect = _largest_rectangle(mask, width, height)
+        if rect is None:
+            break
+        x, y, rect_width, rect_height = rect
+        for row in range(y, y + rect_height):
+            offset = row * width + x
+            mask[offset : offset + rect_width] = b"\x00" * rect_width
+        rectangles.append([left + x, top + y, rect_width, rect_height])
+    return rectangles
+
+
+def _plausible_slot_box(
+    box: list[int],
+    width: int,
+    height: int,
+    max_fraction: float,
+    reject_multiple_edges: bool = False,
+) -> bool:
+    """Geometry sanity check shared by detected components and carved rectangles."""
+    x, y, box_width, box_height = box
+    if box_width <= 0 or box_height <= 0:
+        return False
+    fraction = (box_width * box_height) / float(width * height)
+    if not PLACEHOLDER_MIN_FRACTION <= fraction <= max_fraction:
+        return False
+    if box_width < width * 0.02 or box_height < height * 0.02:
+        return False
+    # Extreme strips are text bars or frame edges, not photo fields.
+    if not 0.12 <= box_width / float(box_height) <= 8.0:
+        return False
+    # Full-width/full-height strips are background or edge bars, not slots.
+    if box_width >= width * 0.95 or box_height >= height * 0.95:
+        return False
+    if reject_multiple_edges:
+        # A background chunk carved out of a corner touches several sheet edges;
+        # a real photo field is enclosed by artwork on at least two opposite sides.
+        edges = (x <= 1) + (y <= 1) + (x + box_width >= width - 1) + (y + box_height >= height - 1)
+        if edges >= 2:
+            return False
+    return True
+
+
+
 def _flat_region_boxes(image) -> list[list[int]]:
     """Find large flat-colour rectangular regions (photo placeholders) in a composite.
 
@@ -195,20 +303,30 @@ def _flat_region_boxes(image) -> list[list[int]]:
 
     total = width * height
     candidates: list[tuple[int, list[int], tuple[int, int, int]]] = []
-    for entry in stats.values():
+    for root, entry in stats.items():
         left, top, right, bottom = entry["bounds"]
         box_width, box_height = right - left, bottom - top
         if box_width <= 0 or box_height <= 0:
             continue
         area_fraction = entry["area"] / total
-        if not (PLACEHOLDER_MIN_FRACTION <= area_fraction <= PLACEHOLDER_MAX_FRACTION):
+        if area_fraction > PLACEHOLDER_MAX_FRACTION:
+            # Oversized component (photo field merged with the page border):
+            # recover slot-sized rectangles instead of discarding it wholesale.
+            for rect in _maximal_rectangles(
+                run_rows, union_find, root, entry["bounds"], MAX_RECTS_PER_COMPONENT
+            ):
+                if _plausible_slot_box(
+                    rect, width, height, PLACEHOLDER_MAX_FRACTION_SPLIT, reject_multiple_edges=True
+                ):
+                    candidates.append((rect[2] * rect[3], rect, entry["key"]))
+            continue
+        if area_fraction < PLACEHOLDER_MIN_FRACTION:
             continue
         if entry["area"] / (box_width * box_height) < PLACEHOLDER_FILL_RATIO:
             continue
-        if box_width < width * 0.02 or box_height < height * 0.02:
-            continue
-        # Full-width/full-height strips are background or edge bars, not slots.
-        if box_width >= width * 0.95 or box_height >= height * 0.95:
+        if not _plausible_slot_box(
+            [left, top, box_width, box_height], width, height, PLACEHOLDER_MAX_FRACTION
+        ):
             continue
         candidates.append((entry["area"], [left, top, box_width, box_height], entry["key"]))
 
@@ -223,11 +341,9 @@ def _flat_region_boxes(image) -> list[list[int]]:
         return dominant / (crop.width * crop.height) >= PLACEHOLDER_DOMINANT_FRACTION
 
     candidates = [item for item in candidates if is_flat(item[1])]
-    strong = [item for item in candidates if _is_strong_color(item[2])]
-    if strong:
-        candidates = strong
-
-    candidates.sort(key=lambda item: -item[0])
+    # Prefer dark/saturated placeholder fills, but keep neutral (white/grey) ones:
+    # many album templates use plain white photo fields.
+    candidates.sort(key=lambda item: (not _is_strong_color(item[2]), -item[0]))
     kept: list[tuple[int, list[int], tuple[int, int, int]]] = []
     for area, box, key in candidates:
         if any(_overlap_ratio(box, other) >= 0.85 for _, other, _ in kept):
@@ -270,6 +386,43 @@ def _overlap_ratio(a: list[int], b: list[int]) -> float:
     intersection = (right - left) * (bottom - top)
     smaller = min(aw * ah, bw * bh)
     return intersection / smaller if smaller else 0.0
+
+
+def _intersect_box(a, b) -> list[int] | None:
+    left, top = max(int(a[0]), int(b[0])), max(int(a[1]), int(b[1]))
+    right, bottom = min(int(a[2]), int(b[2])), min(int(a[3]), int(b[3]))
+    if right <= left or bottom <= top:
+        return None
+    return [left, top, right, bottom]
+
+
+def _clipping_boxes(psd) -> list[list[int]]:
+    """Photo layers clipped inside a frame, intersected with their base layer.
+
+    The intersection is the visible photo area: a full-sheet texture clipped to a
+    frame yields the frame's rectangle, not the whole document.
+    """
+    found: list[list[int]] = []
+
+    def walk(group) -> None:
+        previous = None
+        for layer in group:
+            try:
+                if getattr(layer, "clipping", False) and previous is not None:
+                    layer_bbox = getattr(layer, "bbox", None)
+                    previous_bbox = getattr(previous, "bbox", None)
+                    if layer_bbox and previous_bbox:
+                        intersection = _intersect_box(layer_bbox, previous_bbox)
+                        if intersection is not None:
+                            found.append(intersection)
+                if hasattr(layer, "__iter__"):
+                    walk(layer)
+            except Exception:
+                continue
+            previous = layer
+
+    walk(psd)
+    return found
 
 
 def _composite_boxes(psd) -> list[list[int]]:
@@ -336,6 +489,18 @@ def _detect_psd_layout(
         return 0, 0, ()
 
     boxes = _composite_boxes(psd)
+
+    # Clipping masks are a strong structural signal; merge them with the
+    # composite boxes instead of only using them when the composite finds nothing.
+    for raw_box in _clipping_boxes(psd):
+        box = _clamp_box(raw_box, doc_width, doc_height)
+        if box is None:
+            continue
+        if not _plausible_slot_box(box, doc_width, doc_height, PLACEHOLDER_MAX_FRACTION_SPLIT):
+            continue
+        if any(_overlap_ratio(box, kept) >= 0.5 for kept in boxes):
+            continue
+        boxes.append(box)
 
     if not boxes:
         candidates: list[tuple[int, list[int]]] = []
@@ -407,13 +572,15 @@ def detect_slots(
     expected_count: int = 0,
     sheet_width: int = SHEET_WIDTH_PX,
     sheet_height: int = SHEET_HEIGHT_PX,
+    fallback: bool = True,
 ) -> list[list[int]]:
     """Detect photo slots in a 12x36 PNG/PSD template, falling back to a preset grid.
 
     PNG templates use alpha transparency. PSD templates analyse the composite for
     flat placeholder rectangles, then the layer structure (name hints, smart objects,
     clipping masks, flat colour layers). The preset grid is only used when nothing
-    is detected.
+    is detected and ``fallback`` is true; pass ``fallback=False`` when a generic
+    grid would misrepresent the template (e.g. drawing it over a PSD composite).
     """
     path = Path(template_path)
     boxes: list[list[int]] = []
@@ -454,6 +621,8 @@ def detect_slots(
                 return scaled[: max(1, int(expected_count))]
             return scaled
 
+    if not fallback:
+        return []
     count = max(1, int(expected_count or 4))
     return preset_grid(count, sheet_width, sheet_height)
 

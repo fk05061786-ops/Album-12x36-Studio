@@ -206,16 +206,42 @@ def check_auto_album_psd_first():
         s["template_path"] for s in spreads
     ]
 
-    # Fallback: JPG is used when the PSD cannot cover the batch or has no slots.
-    for psd_path in ("/tmp/small.psd", "/tmp/empty.psd"):
-        spreads = auto_album.build_album_spreads(
-            [{"path": "/tmp/match.jpg"}, {"path": psd_path}],
-            landscape_batch,
-            slot_detector_fn=detector,
-            spread_count=1,
-            target_slots=8,
-        )
-        assert spreads[0]["template_path"] == "/tmp/match.jpg", (psd_path, spreads[0]["template_path"])
+    # Strict PSD-only: even a 4-slot PSD is used for an 8-photo batch instead of the JPG.
+    spreads = auto_album.build_album_spreads(
+        [{"path": "/tmp/match.jpg"}, {"path": "/tmp/small.psd"}],
+        landscape_batch,
+        slot_detector_fn=detector,
+        spread_count=1,
+        target_slots=8,
+    )
+    assert spreads[0]["template_path"] == "/tmp/small.psd", spreads[0]["template_path"]
+
+    # JPG is used only when no PSD has usable slots.
+    spreads = auto_album.build_album_spreads(
+        [{"path": "/tmp/match.jpg"}, {"path": "/tmp/empty.psd"}],
+        landscape_batch,
+        slot_detector_fn=detector,
+        spread_count=1,
+        target_slots=8,
+    )
+    assert spreads[0]["template_path"] == "/tmp/match.jpg", spreads[0]["template_path"]
+
+    # Sheet planning: N photos at 8 per sheet -> ceil(N / 8).
+    assert auto_album.plan_sheet_count(73) == 10
+    assert auto_album.plan_sheet_count(0) == 0
+    assert auto_album.plan_sheet_count(8) == 1
+    assert auto_album.plan_sheet_count(9) == 2
+    spreads = auto_album.build_album_spreads(
+        [{"path": "/tmp/portrait.psd"}],
+        landscape_batch,
+        slot_detector_fn=detector,
+        spread_count=1,
+        target_slots=8,
+    )
+    meta = spreads[0]["auto_build"]
+    assert meta["planned_sheets"] == 1, meta
+    assert meta["photo_total"] == 8, meta
+    assert meta["target_slots"] == 8, meta
 
 
 if __name__ == "__main__":

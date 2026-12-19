@@ -12,9 +12,9 @@ Placement = dict[str, Any]
 ORIENTATION_TOLERANCE = 1.05
 # Penalty used when a photo or slot has no usable dimensions.
 UNKNOWN_RATIO_PENALTY = 0.35
-# Reuse penalties: PSD layouts may repeat when they fit the batch better than a
-# JPG/PNG alternative; non-PSD templates keep a stronger variety preference.
-REUSE_PENALTY_PSD = 0.5
+# Reuse penalties: PSD layouts repeat freely while they remain the best fit;
+# JPG/PNG templates keep a strong variety preference for when PSDs run out.
+REUSE_PENALTY_PSD = 0.0
 REUSE_PENALTY_OTHER = 3.0
 # Default photo window used to choose a template for the next sheet.
 DEFAULT_TARGET_SLOTS = 8
@@ -240,6 +240,19 @@ def _fit_score(
     return count_penalty + orientation_penalty + aspect_penalty * 2.0
 
 
+def plan_sheet_count(photo_count: int, target_slots: int = DEFAULT_TARGET_SLOTS) -> int:
+    """Sheets needed to place ``photo_count`` photos at ``target_slots`` per sheet."""
+    try:
+        count = max(0, int(photo_count))
+    except Exception:
+        return 0
+    try:
+        slots = max(1, int(target_slots))
+    except Exception:
+        slots = DEFAULT_TARGET_SLOTS
+    return (count + slots - 1) // slots
+
+
 def _select_template(
     templates: list[dict[str, Any]],
     profiles: dict[str, dict[str, Any]],
@@ -248,13 +261,21 @@ def _select_template(
 ) -> int:
     """Pick the template that best fits the next photo window.
 
-    PSD-first: when any PSD has usable slots and can cover the batch, only PSDs are
-    considered. JPG/PNG templates are used only when no PSD covers the batch or no
-    PSD has usable slots. Within the pool, fit (slot count, P/L mix, aspect ratios)
-    is scored first and reuse is a small penalty for PSDs, a larger one otherwise.
+    Strict PSD-first: as soon as any PSD has usable slots, only PSDs are
+    considered - JPG/PNG templates are never mixed in, even when a PSD has fewer
+    slots than the batch (the leftover photos simply continue on the next sheet).
+    JPG/PNG is used only when no PSD at all has usable slots. Within the PSD pool,
+    fit (slot count, P/L mix, aspect ratios) decides, and PSDs may repeat while
+    they stay the best match instead of cycling through the folder.
     """
     if not window_photos:
-        return min(range(len(templates)), key=lambda i: (use_counts.get(templates[i]["path"], 0), i))
+        psd_indexes = [
+            index
+            for index, template in enumerate(templates)
+            if _is_psd(template) and (profiles.get(template["path"]) or {}).get("slot_count", 0) > 0
+        ]
+        pool = psd_indexes or list(range(len(templates)))
+        return min(pool, key=lambda i: (use_counts.get(templates[i]["path"], 0), i))
 
     window_portrait = sum(1 for p in window_photos if p["orientation"] == "portrait")
     window_landscape = sum(1 for p in window_photos if p["orientation"] == "landscape")
@@ -264,16 +285,7 @@ def _select_template(
         for index, template in enumerate(templates)
         if _is_psd(template) and (profiles.get(template["path"]) or {}).get("slot_count", 0) > 0
     ]
-    pool: list[int] = []
-    if psd_indexes:
-        # A PSD "covers" the batch when it has at least as many slots as the window.
-        pool = [
-            index
-            for index in psd_indexes
-            if profiles[templates[index]["path"]]["slot_count"] >= len(window_photos)
-        ]
-    if not pool:
-        pool = list(range(len(templates)))
+    pool: list[int] = psd_indexes or list(range(len(templates)))
 
     def score(index: int) -> tuple[float, int]:
         template = templates[index]
@@ -329,7 +341,7 @@ def build_album_spreads(
     {"template_path": str, "placements": [{"photo_id","photo_path","box",...}],
      "auto_build": {"slot_count", "expected_slots", "slot_shortfall", "photos_placed",
                     "orientation_matches", "portrait_slots", "landscape_slots",
-                    "square_slots"}}
+                    "square_slots", "planned_sheets", "photo_total", "target_slots"}}
     """
     normalized_templates = _normalize_templates(templates)
     normalized_photos = _normalize_photos(photos)
@@ -352,19 +364,28 @@ def build_album_spreads(
         # No templates: return empty spreads so caller can still create sheets.
         return [{"template_path": "", "placements": []} for _ in range(spread_count)]
 
-    # Detect slots once per template path (detectors are often expensive on PSDs).
+    # Detect slots lazily: PSDs first (the preferred pool), other formats only when
+    # no PSD exposes a usable slot. Detectors are expensive on real templates.
     boxes_by_path: dict[str, list[list[int]]] = {}
-    for template in normalized_templates:
-        path = template["path"]
-        if path in boxes_by_path:
-            continue
-        boxes: list[list[int]] = []
-        if slot_detector_fn is not None:
-            try:
-                boxes = _normalize_boxes(slot_detector_fn(path))
-            except Exception:
-                boxes = []
-        boxes_by_path[path] = boxes
+
+    def ensure_boxes(path: str) -> list[list[int]]:
+        if path not in boxes_by_path:
+            boxes: list[list[int]] = []
+            if slot_detector_fn is not None:
+                try:
+                    boxes = _normalize_boxes(slot_detector_fn(path))
+                except Exception:
+                    boxes = []
+            boxes_by_path[path] = boxes
+        return boxes_by_path[path]
+
+    psd_paths = [t["path"] for t in normalized_templates if _is_psd(t)]
+    other_paths = [t["path"] for t in normalized_templates if not _is_psd(t)]
+    for path in psd_paths:
+        ensure_boxes(path)
+    if not any(profile_template(ensure_boxes(path))["slot_count"] for path in psd_paths):
+        for path in other_paths:
+            ensure_boxes(path)
 
     profiles = {path: profile_template(boxes) for path, boxes in boxes_by_path.items()}
     detected_counts = [profile["slot_count"] for profile in profiles.values() if profile["slot_count"]]
@@ -384,7 +405,7 @@ def build_album_spreads(
 
     # Phase A: consume the photo queue in order, choosing the best template per window.
     max_spreads = max(spread_count, 0) + len(normalized_photos) + len(normalized_templates)
-    while len(spreads) < max_spreads and (queue or len(spreads) < spread_count):
+    while queue and len(spreads) < max_spreads:
         window = queue[:target_slots]
         template = normalized_templates[
             _select_template(normalized_templates, profiles, [normalized_photos[i] for i in window], template_use_counts)
@@ -408,6 +429,15 @@ def build_album_spreads(
         spreads.append({"template_path": template["path"], "placements": placements})
         spread_used_sets.append(spread_used)
 
+    # Honor an explicit minimum sheet count without dropping any photo.
+    while len(spreads) < spread_count:
+        template = normalized_templates[
+            _select_template(normalized_templates, profiles, [], template_use_counts)
+        ]
+        template_use_counts[template["path"]] = template_use_counts.get(template["path"], 0) + 1
+        spreads.append({"template_path": template["path"], "placements": []})
+        spread_used_sets.append(set())
+
     # Phase B: fill leftover slots with evenly reused photos (never duplicates first).
     if normalized_photos:
         for spread, spread_used in zip(spreads, spread_used_sets):
@@ -423,6 +453,7 @@ def build_album_spreads(
                 photo_use_counts[photo_index] += 1
 
     # Per-sheet report metadata.
+    planned_sheets = plan_sheet_count(len(normalized_photos), target_slots)
     for spread in spreads:
         boxes = boxes_by_path.get(spread["template_path"]) or fallback
         profile = profiles.get(spread["template_path"]) or profile_template([])
@@ -441,6 +472,9 @@ def build_album_spreads(
             "portrait_slots": profile["portrait"],
             "landscape_slots": profile["landscape"],
             "square_slots": profile["square"],
+            "planned_sheets": planned_sheets,
+            "photo_total": len(normalized_photos),
+            "target_slots": target_slots,
         }
 
     for sheet_index, spread in enumerate(spreads, start=1):
@@ -467,4 +501,4 @@ def build_album_spreads(
     return spreads
 
 
-__all__ = ["build_album_spreads", "profile_template"]
+__all__ = ["build_album_spreads", "plan_sheet_count", "profile_template"]

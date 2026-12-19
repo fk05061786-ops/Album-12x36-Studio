@@ -31,7 +31,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.auto_album import build_album_spreads
+from src.core.auto_album import build_album_spreads, plan_sheet_count
 from src.core.exporter import export_project_sheets, render_12x36_sheet
 from src.core.photo_manager import scan_photos
 from src.core.slot_detector import detect_slots
@@ -233,10 +233,17 @@ class MainWindow(QMainWindow):
         right_layout.addLayout(self._folder_row("Client Photo Folder", self.choose_photo_folder))
         photo_head = QHBoxLayout()
         photo_head.addWidget(QLabel("Photos"))
+        self.photo_count_label = QLabel("Photos: 0 total | Used: 0 | Remaining: 0")
+        self.photo_count_label.setObjectName("mutedLabel")
+        photo_head.addWidget(self.photo_count_label)
         photo_head.addStretch(1)
         self.hide_used_check = QCheckBox("Hide Used")
-        self.hide_used_check.toggled.connect(self._refresh_photo_list)
+        self.hide_used_check.toggled.connect(self._on_photo_filter_toggled)
         photo_head.addWidget(self.hide_used_check)
+        self.remaining_only_check = QCheckBox("Remaining Only")
+        self.remaining_only_check.setToolTip("Show only photos that are not placed on any sheet yet")
+        self.remaining_only_check.toggled.connect(self._on_photo_filter_toggled)
+        photo_head.addWidget(self.remaining_only_check)
         right_layout.addLayout(photo_head)
 
         self.photo_list = QListWidget()
@@ -441,7 +448,8 @@ class MainWindow(QMainWindow):
             return
         self._sync_spread_template(path)
         self.canvas.set_template(path)
-        slots = detect_slots(path)
+        # Never invent a preset grid: when detection finds nothing, show the art only.
+        slots = detect_slots(path, fallback=False)
         self.canvas.set_slots(slots)
         # keep existing placements where possible (same slot count); trim extras
         spread = self._ensure_spread()
@@ -452,7 +460,10 @@ class MainWindow(QMainWindow):
         self.selected_slot = -1
         self.canvas.select_slot(-1)
         self._sync_inspector()
-        self.statusBar().showMessage(f"Template loaded: {Path(path).name} ({len(slots)} slots)", 4000)
+        message = f"Template loaded: {Path(path).name} ({len(slots)} slots)"
+        if not slots:
+            message += " - no placeholder detected, template art shown without slots"
+        self.statusBar().showMessage(message, 5000)
 
     def choose_photo_folder(self) -> None:
         start = self.prefs.get("last_photo_dir") or ""
@@ -465,7 +476,10 @@ class MainWindow(QMainWindow):
     def load_photos(self, folder: str) -> None:
         self.photos = scan_photos(folder)
         self._refresh_photo_list()
-        self.statusBar().showMessage(f"Loaded {len(self.photos)} photos", 5000)
+        planned = plan_sheet_count(len(self.photos))
+        self.statusBar().showMessage(
+            f"Loaded {len(self.photos)} photos - {planned} sheets planned at 8/sheet", 6000
+        )
 
     def _used_photo_paths(self) -> set[str]:
         used: set[str] = set()
@@ -479,23 +493,38 @@ class MainWindow(QMainWindow):
                         used.add(str(Path(path)))
         return used
 
+    def _on_photo_filter_toggled(self, checked: bool) -> None:
+        # "Hide Used" and "Remaining Only" express the same filter; keep one active.
+        if checked:
+            other = self.remaining_only_check if self.sender() is self.hide_used_check else self.hide_used_check
+            other.blockSignals(True)
+            other.setChecked(False)
+            other.blockSignals(False)
+        self._refresh_photo_list()
+
     def _refresh_photo_list(self) -> None:
         self.photo_list.clear()
         used = self._used_photo_paths()
         hide_used = self.hide_used_check.isChecked()
+        remaining_only = self.remaining_only_check.isChecked()
+        total = len(self.photos)
+        used_count = sum(1 for item in self.photos if str(Path(str(item.get("path") or ""))) in used)
+        self.photo_count_label.setText(
+            f"Photos: {total} total | Used: {used_count} | Remaining: {total - used_count}"
+        )
         for item in self.photos:
             path = str(item.get("path") or "")
             name = str(item.get("name") or Path(path).name)
             norm = str(Path(path))
             is_used = norm in used
-            if hide_used and is_used:
+            if is_used and (hide_used or remaining_only):
                 continue
             thumb = str(item.get("thumbnail") or "")
             icon = QIcon(thumb) if thumb and Path(thumb).exists() else QIcon()
             label = f"✓ {name}" if is_used else name
             list_item = QListWidgetItem(icon, label)
             list_item.setData(Qt.ItemDataRole.UserRole, item)
-            tip = path + ("\nStatus: used in project" if is_used else "")
+            tip = path + ("\nStatus: used in project" if is_used else "\nStatus: remaining")
             list_item.setToolTip(tip)
             if is_used:
                 list_item.setForeground(Qt.GlobalColor.gray)
@@ -526,7 +555,7 @@ class MainWindow(QMainWindow):
         template_path = str(spread.get("template_path") or "")
         if template_path:
             self.canvas.set_template(template_path)
-            slots = detect_slots(template_path)
+            slots = detect_slots(template_path, fallback=False)
             self.canvas.set_slots(slots)
         else:
             self.canvas.set_template("")
@@ -872,8 +901,8 @@ class MainWindow(QMainWindow):
 
         def _slot_detector(path: str) -> list[list[int]]:
             try:
-                # Detect every slot the template exposes; do not truncate to a grid size.
-                return detect_slots(path)
+                # Detect every slot the template exposes; never fall back to a grid.
+                return detect_slots(path, fallback=False)
             except Exception:
                 return []
 
@@ -881,7 +910,10 @@ class MainWindow(QMainWindow):
         usable = [t for t in self.templates if t.get("is_12x36")] or self.templates
 
         try:
-            spreads = build_album_spreads(usable, self.photos, slot_detector_fn=_slot_detector, spread_count=len(usable))
+            # spread_count=0: create exactly the sheets the photos need (no empty padding).
+            spreads = build_album_spreads(
+                usable, self.photos, slot_detector_fn=_slot_detector, spread_count=0
+            )
         except Exception as exc:
             QMessageBox.critical(self, "Auto-Build Failed", str(exc))
             return
@@ -895,10 +927,14 @@ class MainWindow(QMainWindow):
 
         slot_counts = [int((s.get("auto_build") or {}).get("slot_count", 0)) for s in spreads]
         short_sheets = sum(1 for s in spreads if (s.get("auto_build") or {}).get("slot_shortfall"))
-        message = f"Auto-built {len(spreads)} sheets - slots per sheet: {slot_counts}"
+        planned = plan_sheet_count(len(self.photos))
+        message = (
+            f"Auto-built {len(spreads)} sheets for {len(self.photos)} photos "
+            f"({planned} planned at 8/sheet) - slots per sheet: {slot_counts}"
+        )
         if short_sheets:
             message += f" - {short_sheets} sheet(s) had fewer slots than expected; extra sheets were added"
-        self.statusBar().showMessage(message, 10000)
+        self.statusBar().showMessage(message, 12000)
 
 
 __all__ = ["MainWindow"]

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import logging
+from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QUrl
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QKeySequence, QPixmap, QUndoStack
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -34,6 +36,11 @@ from PySide6.QtWidgets import (
 from src.core.auto_album import SMART_CROP_ZOOM, build_album_spreads, plan_sheet_count
 from src.core.exporter import export_project_sheets, render_12x36_sheet
 from src.core.photo_manager import scan_photos
+from src.core.recovery import (
+    clear_recovery_files,
+    find_latest_recovery,
+    save_recovery_snapshot,
+)
 from src.core.smart_crop import compute_smart_crop_pan, detect_faces, open_photo
 from src.core.slot_detector import detect_slots
 from src.core.slot_overrides import (
@@ -61,6 +68,11 @@ from src.utils.project_io import (
     validate_missing_paths,
 )
 
+logger = logging.getLogger(__name__)
+
+# Crash-recovery autosave cadence (2.5 minutes).
+AUTOSAVE_INTERVAL_MS = 150_000
+
 
 class MainWindow(QMainWindow):
     """Three-pane studio workspace for assembling 12x36 album sheets."""
@@ -78,6 +90,8 @@ class MainWindow(QMainWindow):
         self.selected_slot = -1
         self._slot_baseline: list[list[int]] = []
         self._last_slot_boxes: list[list[int]] | None = None
+        self._force_dirty = False
+        self._autosave_interval_ms = AUTOSAVE_INTERVAL_MS
         self.undo_stack = QUndoStack(self)
 
         self._build_actions()
@@ -86,6 +100,15 @@ class MainWindow(QMainWindow):
         self._refresh_spread_strip()
         self._select_spread(0)
         self._sync_inspector()
+
+        self.undo_stack.cleanChanged.connect(self._on_clean_changed)
+        self._update_title()
+        self._autosave_timer = QTimer(self)
+        self._autosave_timer.setInterval(self._autosave_interval_ms)
+        self._autosave_timer.timeout.connect(self._autosave_recovery)
+        self._autosave_timer.start()
+        # Deferred so a recovery prompt never blocks window construction.
+        QTimer.singleShot(0, self._check_startup_recovery)
 
     # ---------- UI construction ----------
 
@@ -1220,6 +1243,133 @@ class MainWindow(QMainWindow):
         )
         self.statusBar().showMessage("Slot cleared", 2000)
 
+    # ---------- Autosave / crash recovery ----------
+
+    def _is_dirty(self) -> bool:
+        return self._force_dirty or not self.undo_stack.isClean()
+
+    def _on_clean_changed(self, _clean: bool) -> None:
+        self._update_title()
+
+    def _update_title(self) -> None:
+        project_path = str(self.project.get("project_path") or "")
+        name = Path(project_path).name if project_path else "Untitled Album"
+        marker = " *" if self._is_dirty() else ""
+        self.setWindowTitle(f"Album 12x36 Studio - {name}{marker}")
+
+    def _mark_project_clean(self) -> None:
+        self._force_dirty = False
+        self.undo_stack.setClean()
+        self._update_title()
+
+    def _write_recovery_snapshot(self) -> Path | None:
+        spreads = [s for s in (self.project.get("spreads") or []) if isinstance(s, dict)]
+        if not spreads:
+            return None
+        # Nothing worth recovering in a blank project.
+        if not any((s.get("placements") or s.get("template_path")) for s in spreads):
+            return None
+        return save_recovery_snapshot(
+            self.project, original_path=str(self.project.get("project_path") or "")
+        )
+
+    def _autosave_recovery(self) -> None:
+        if not self._is_dirty():
+            return
+        try:
+            path = self._write_recovery_snapshot()
+        except Exception as exc:
+            self.statusBar().showMessage(f"Autosave failed: {exc}", 5000)
+            return
+        if path is not None:
+            self.statusBar().showMessage(
+                f"Autosaved recovery snapshot at {datetime.now():%H:%M}", 4000
+            )
+
+    def _check_startup_recovery(self) -> None:
+        try:
+            payload = find_latest_recovery()
+        except Exception as exc:
+            self.statusBar().showMessage(f"Recovery check failed: {exc}", 5000)
+            return
+        if not payload:
+            return
+        choice = self._prompt_recovery(payload)
+        if choice == "recover":
+            self._load_recovered_project(payload)
+        elif choice == "discard":
+            clear_recovery_files()
+        # "cancel" keeps the recovery file for a later launch.
+
+    def _prompt_recovery(self, payload: dict) -> str:
+        saved_at = str(payload.get("saved_at") or "")
+        try:
+            saved_at = datetime.fromisoformat(saved_at).astimezone().strftime("%Y-%m-%d %H:%M")
+        except ValueError:
+            pass
+        original = str(payload.get("original_project_path") or "")
+        box = QMessageBox(self)
+        box.setWindowTitle("Recover Unsaved Work")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("Unsaved album work was found from a previous session.")
+        details = [
+            f"Recovered at: {saved_at or 'unknown time'}",
+            f"Sheets: {int(payload.get('sheet_count') or 0)} | "
+            f"Photos placed: {int(payload.get('placement_count') or 0)}",
+        ]
+        if original:
+            details.append(f"Original project: {original}")
+        box.setInformativeText("\n".join(details))
+        recover_btn = box.addButton("Recover", QMessageBox.ButtonRole.AcceptRole)
+        discard_btn = box.addButton("Discard", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is recover_btn:
+            return "recover"
+        if clicked is discard_btn:
+            return "discard"
+        return "cancel"
+
+    def _load_recovered_project(self, payload: dict) -> None:
+        project = payload.get("project")
+        if not isinstance(project, dict):
+            self.statusBar().showMessage("Recovery data is invalid", 5000)
+            return
+        original = str(payload.get("original_project_path") or "")
+        self.project = project
+        if original:
+            # Remember where it came from, but never overwrite that file on recovery.
+            self.project.setdefault("project_path", original)
+        self.current_spread = 0
+        self.selected_slot = -1
+        self._last_slot_boxes = None
+        self.undo_stack.clear()
+        # Recovered work is unsaved: force the dirty marker until the user saves.
+        self._force_dirty = True
+        self._refresh_spread_strip()
+        self._select_spread(0)
+        self._refresh_photo_list()
+        self._sync_inspector()
+        self._update_title()
+        self.statusBar().showMessage(
+            f"Recovered unsaved work from {payload.get('saved_at') or 'a previous session'} "
+            "- save the project to keep it",
+            8000,
+        )
+
+    def closeEvent(self, event) -> None:
+        self._autosave_timer.stop()
+        if self._is_dirty():
+            # Keep the latest work recoverable until it is saved.
+            try:
+                self._write_recovery_snapshot()
+            except Exception as exc:
+                logger.warning("Final recovery snapshot failed: %s", exc)
+        else:
+            clear_recovery_files()
+        super().closeEvent(event)
+
     # ---------- Project actions ----------
 
     def new_project(self) -> None:
@@ -1232,6 +1382,7 @@ class MainWindow(QMainWindow):
         self._select_spread(0)
         self._refresh_photo_list()
         self._sync_inspector()
+        self._mark_project_clean()
         self.statusBar().showMessage("New project created", 3000)
 
     def open_project(self) -> None:
@@ -1253,6 +1404,7 @@ class MainWindow(QMainWindow):
         self._select_spread(0)
         self._refresh_photo_list()
         self._sync_inspector()
+        self._mark_project_clean()
         if missing:
             QMessageBox.warning(
                 self,
@@ -1272,6 +1424,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Save Project Failed", str(exc))
             return
         self.project["project_path"] = path
+        self._mark_project_clean()
+        # A saved project no longer needs a recovery prompt.
+        clear_recovery_files()
         self.statusBar().showMessage(f"Saved {Path(path).name}", 4000)
 
     # ---------- Export / build ----------

@@ -99,6 +99,10 @@ def check_main_window_workflow() -> None:
         override_dir = Path(tmp) / "overrides"
         original_dir = slot_overrides.default_override_dir
         slot_overrides.default_override_dir = lambda: override_dir
+        from src.core import recovery
+
+        original_recovery_dir = recovery.default_recovery_dir
+        recovery.default_recovery_dir = lambda: Path(tmp) / "recovery"
         try:
             from PIL import Image
 
@@ -155,6 +159,7 @@ def check_main_window_workflow() -> None:
             window.close()
         finally:
             slot_overrides.default_override_dir = original_dir
+            recovery.default_recovery_dir = original_recovery_dir
 
 
 check_canvas_editor()

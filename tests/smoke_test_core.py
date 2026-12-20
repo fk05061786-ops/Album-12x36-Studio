@@ -13,6 +13,7 @@ from src.core import (  # noqa: E402
     exporter,
     photo_manager,
     psd_compositor,
+    recovery,
     slot_detector,
     slot_overrides,
     smart_crop,
@@ -262,6 +263,67 @@ def check_exporter_layer_order():
         assert _color_close(outside, (220, 20, 20)), outside
 
 
+def check_recovery():
+    with tempfile.TemporaryDirectory() as td:
+        directory = Path(td) / "recovery"
+        assert recovery.find_latest_recovery(directory) is None
+        assert recovery.has_valid_recovery(directory) is False
+        assert recovery.clear_recovery_files(directory) == 0
+
+        project = {
+            "version": 1,
+            "spreads": [
+                {
+                    "template_path": "t.psd",
+                    "placements": [
+                        {"slot_index": 0, "photo_path": "p.jpg"},
+                        {"slot_index": 1, "photo_path": "q.jpg"},
+                    ],
+                },
+                {"template_path": "", "placements": []},
+            ],
+        }
+        path = recovery.save_recovery_snapshot(
+            project, original_path="C:/albums/a.json", recovery_dir=directory
+        )
+        assert path.is_file() and path.parent == directory
+        payload = recovery.find_latest_recovery(directory)
+        assert payload["project"] == project, payload
+        assert payload["original_project_path"] == "C:/albums/a.json"
+        assert payload["sheet_count"] == 2 and payload["placement_count"] == 2, payload
+        assert payload["saved_at"]
+        assert recovery.has_valid_recovery(directory)
+        # Atomic write leaves no temp files behind.
+        assert not list(directory.glob("*.tmp"))
+
+        # Corrupt JSON is skipped safely (warning suppressed for clean test output).
+        import logging
+
+        good = path.read_bytes()
+        path.write_text("{broken", encoding="utf-8")
+        logging.disable(logging.WARNING)
+        try:
+            assert recovery.find_latest_recovery(directory) is None
+            assert recovery.has_valid_recovery(directory) is False
+        finally:
+            logging.disable(logging.NOTSET)
+
+        # An unserializable project must not clobber the previous snapshot.
+        path.write_bytes(good)
+        try:
+            recovery.save_recovery_snapshot({"bad": object()}, recovery_dir=directory)
+        except TypeError:
+            pass
+        else:
+            raise AssertionError("unserializable project should fail")
+        assert recovery.find_latest_recovery(directory)["project"] == project
+        assert not list(directory.glob("*.tmp"))
+
+        # clear removes every snapshot.
+        assert recovery.clear_recovery_files(directory) >= 1
+        assert recovery.find_latest_recovery(directory) is None
+
+
 def check_exporter():
     assert (exporter.SHEET_WIDTH_PX, exporter.SHEET_HEIGHT_PX) == (10800, 3600)
     assert callable(exporter.render_12x36_sheet)
@@ -473,6 +535,7 @@ if __name__ == "__main__":
     check("slot_detector", check_slot_detector)
     check("slot_overrides", check_slot_overrides)
     check("psd_compositor", check_psd_compositor)
+    check("recovery", check_recovery)
     check("exporter layer order", check_exporter_layer_order)
     check("exporter", check_exporter)
     check("smart_crop", check_smart_crop)

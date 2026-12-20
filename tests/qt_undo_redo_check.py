@@ -35,6 +35,10 @@ def main() -> None:
         override_dir = temp / "overrides"
         original_override_dir = slot_overrides.default_override_dir
         slot_overrides.default_override_dir = lambda: override_dir
+        from src.core import recovery
+
+        original_recovery_dir = recovery.default_recovery_dir
+        recovery.default_recovery_dir = lambda: temp / "recovery"
         try:
             template = temp / "template.png"
             Image.new("RGBA", (3000, 1000), (0, 0, 0, 0)).save(template)
@@ -177,6 +181,7 @@ def main() -> None:
             window.close()
         finally:
             slot_overrides.default_override_dir = original_override_dir
+            recovery.default_recovery_dir = original_recovery_dir
 
     print("QT_UNDO_REDO_CHECK_PASSED")
 

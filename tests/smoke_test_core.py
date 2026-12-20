@@ -13,6 +13,7 @@ from src.core import (  # noqa: E402
     color_management,
     exporter,
     photo_manager,
+    project_validator,
     psd_compositor,
     recovery,
     slot_detector,
@@ -597,6 +598,95 @@ def check_template_modes():
     ) == []
 
 
+def check_project_validator():
+    import os
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        template = root / "template.psd"
+        template.write_bytes(b"x")
+        photo_a = root / "a.jpg"
+        photo_a.write_bytes(b"x")
+        photo_b = root / "b.jpg"
+        photo_b.write_bytes(b"x")
+
+        # Clean project: zero issues and no summary noise.
+        clean = [
+            {
+                "template_path": str(template),
+                "placements": [
+                    {"slot_index": 0, "photo_path": str(photo_a)},
+                    {"slot_index": 1, "photo_path": str(photo_b)},
+                ],
+            }
+        ]
+        report = project_validator.validate_project(clean)
+        assert report["issue_count"] == 0, report
+        assert project_validator.format_validation_summary(report) == "No issues found."
+
+        # Missing template + missing photo with accurate indices.
+        broken = [
+            {"template_path": "", "placements": []},
+            {
+                "template_path": str(root / "gone.psd"),
+                "placements": [{"slot_index": 3, "photo_path": str(root / "gone.jpg")}],
+            },
+        ]
+        report = project_validator.validate_project(broken)
+        assert report["missing_templates"] == [(2, str(root / "gone.psd"))], report
+        assert report["missing_photos"] == [(2, 3, str(root / "gone.jpg"))], report
+        assert report["issue_count"] == 2, report
+        summary = project_validator.format_validation_summary(report)
+        assert "missing template gone.psd" in summary and "missing photo gone.jpg" in summary, summary
+
+        # Duplicate placement across sheets (exact path, portable).
+        duplicates = [
+            {"template_path": "", "placements": [{"slot_index": 0, "photo_path": str(photo_a)}]},
+            {"template_path": "", "placements": [{"slot_index": 2, "photo_path": str(photo_a)}]},
+        ]
+        report = project_validator.validate_project(duplicates)
+        assert len(report["duplicate_photos"]) == 1, report
+        entry = next(iter(report["duplicate_photos"].values()))
+        assert sorted(entry["locations"]) == [(1, 0), (2, 2)], entry
+
+        # Case/separator variants count as the same photo on Windows.
+        if os.name == "nt":
+            variant = str(photo_a).upper().replace("/", "\\")
+            report = project_validator.validate_project(
+                [
+                    {"template_path": "", "placements": [{"slot_index": 0, "photo_path": str(photo_a)}]},
+                    {"template_path": "", "placements": [{"slot_index": 1, "photo_path": variant}]},
+                ]
+            )
+            assert len(report["duplicate_photos"]) == 1, (variant, report)
+
+        # Empty slots come from the known slot count.
+        report = project_validator.validate_project(
+            [
+                {
+                    "template_path": "",
+                    "auto_build": {"slot_count": 3},
+                    "placements": [{"slot_index": 0, "photo_path": str(photo_a)}],
+                }
+            ]
+        )
+        assert report["empty_slots"] and report["empty_slots"][0]["empty"] == 2, report
+        assert report["issue_count"] == 2, report
+
+        # Malformed spreads / placements never crash.
+        report = project_validator.validate_project(
+            [
+                None,
+                {},
+                {"template_path": None, "placements": [None, {}, {"slot_index": "x", "photo_path": None}]},
+                "nonsense",
+                {"placements": "not-a-list"},
+            ]
+        )
+        assert isinstance(report, dict) and "issue_count" in report, report
+        assert project_validator.validate_project(None)["issue_count"] == 0
+
+
 def check_exporter():
     assert (exporter.SHEET_WIDTH_PX, exporter.SHEET_HEIGHT_PX) == (10800, 3600)
     assert callable(exporter.render_12x36_sheet)
@@ -814,6 +904,7 @@ if __name__ == "__main__":
     check("recovery", check_recovery)
     check("exporter layer order", check_exporter_layer_order)
     check("color_management", check_color_management)
+    check("project_validator", check_project_validator)
     check("export formats", check_export_formats)
     check("exporter", check_exporter)
     check("smart_crop", check_smart_crop)

@@ -47,6 +47,7 @@ from src.core.auto_album import (
 )
 from src.core.exporter import export_project_sheets, render_12x36_sheet
 from src.core.photo_manager import scan_photos
+from src.core.project_validator import format_validation_summary, validate_project
 from src.core.recovery import (
     clear_recovery_files,
     find_latest_recovery,
@@ -177,6 +178,11 @@ class MainWindow(QMainWindow):
                 action.setShortcut(shortcut)
             self.toolbar.addAction(action)
             self.menu_file.addAction(action)
+
+        self.menu_file.addSeparator()
+        self._action_validate = QAction("Validate Project", self)
+        self._action_validate.triggered.connect(self.validate_project_action)
+        self.menu_file.addAction(self._action_validate)
 
         self.menu_edit = self.menuBar().addMenu("Edit")
         self.menu_edit.addAction(self.undo_action)
@@ -1553,11 +1559,44 @@ class MainWindow(QMainWindow):
 
     # ---------- Export / build ----------
 
+    def _confirm_validation(self, report: dict) -> bool:
+        """True when export should continue (clean project or operator chose Anyway)."""
+        if not report or not report.get("issue_count"):
+            return True
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Export Validation")
+        box.setText("The project has issues that may affect the print:")
+        box.setInformativeText(format_validation_summary(report))
+        export_btn = box.addButton("Export Anyway", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        return box.clickedButton() is export_btn
+
+    def validate_project_action(self) -> None:
+        report = validate_project(self.project.get("spreads") or [])
+        if report.get("issue_count"):
+            QMessageBox.warning(self, "Project Validation", format_validation_summary(report))
+        else:
+            QMessageBox.information(
+                self, "Project Validation", "No issues found - the project is ready to export."
+            )
+        self.statusBar().showMessage(
+            f"Validation: {report.get('issue_count', 0)} issue(s) across "
+            f"{report.get('sheet_count', 0)} sheet(s)",
+            5000,
+        )
+
     def export_current_sheet(self) -> None:
         spread = self._ensure_spread()
         template_path = str(spread.get("template_path") or "")
         if not template_path:
             QMessageBox.information(self, "Export", "Select a template before exporting.")
+            return
+        # Pad to the real sheet index so the validation summary names the right sheet.
+        report = validate_project([{} for _ in range(self.current_spread)] + [spread])
+        if not self._confirm_validation(report):
+            self.statusBar().showMessage("Export cancelled - fix the validation issues first", 4000)
             return
         start = self.prefs.get("last_export_dir") or ""
         path, _ = QFileDialog.getSaveFileName(self, "Export Current Sheet", start or "sheet.jpg", "JPEG (*.jpg *.jpeg)")
@@ -1601,6 +1640,10 @@ class MainWindow(QMainWindow):
         return formats[format_combo.currentIndex()], name_edit.text().strip()
 
     def export_all_sheets(self) -> None:
+        report = validate_project(self.project.get("spreads") or [])
+        if not self._confirm_validation(report):
+            self.statusBar().showMessage("Export cancelled - fix the validation issues first", 4000)
+            return
         options = self._prompt_export_options()
         if options is None:
             return

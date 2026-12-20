@@ -533,6 +533,70 @@ def check_recursive_photo_scan():
         assert [p.name for p in files] == ["a.jpg", "b.jpg"], files
 
 
+def check_template_modes():
+    slots8 = [[i * 1350, 0, 1350, 900] for i in range(8)]
+
+    def detector(path):
+        return [] if path.endswith("slotless.psd") else slots8
+
+    photos = [
+        {"id": f"p{i}", "path": f"/tmp/p{i}.jpg", "width": 6000, "height": 4000}
+        for i in range(8)
+    ]
+    jpg = {"path": "/tmp/layout.jpg"}
+    psd = {"path": "/tmp/layout.psd"}
+    slotless = {"path": "/tmp/slotless.psd"}
+
+    # psd_only: a JPG-only pool never falls back (no spreads at all).
+    assert auto_album.build_album_spreads(
+        [jpg], photos, slot_detector_fn=detector, spread_count=0
+    ) == []
+
+    # psd_only with a usable PSD never picks the JPG.
+    spreads = auto_album.build_album_spreads(
+        [jpg, psd], photos, slot_detector_fn=detector, spread_count=0
+    )
+    assert spreads and all(s["template_path"] == "/tmp/layout.psd" for s in spreads), spreads
+    assert spreads[0]["auto_build"]["template_mode"] == "psd_only"
+
+    # prefer_psd: PSD first...
+    spreads = auto_album.build_album_spreads(
+        [jpg, psd],
+        photos,
+        slot_detector_fn=detector,
+        spread_count=0,
+        template_mode=auto_album.TEMPLATE_MODE_PREFER_PSD,
+    )
+    assert all(s["template_path"] == "/tmp/layout.psd" for s in spreads), spreads
+
+    # ...and JPG/PNG only when no PSD has usable slots, with a visible warning.
+    spreads = auto_album.build_album_spreads(
+        [jpg, slotless],
+        photos,
+        slot_detector_fn=detector,
+        spread_count=0,
+        template_mode=auto_album.TEMPLATE_MODE_PREFER_PSD,
+    )
+    assert spreads and spreads[0]["template_path"] == "/tmp/layout.jpg", spreads[0]["template_path"]
+    warning = spreads[0]["auto_build"]["unsupported_template_warning"]
+    assert "No usable PSD" in warning and "slotless.psd" in warning, warning
+
+    # all: every supported template competes (JPG wins ties by folder order).
+    spreads = auto_album.build_album_spreads(
+        [jpg, psd],
+        photos,
+        slot_detector_fn=detector,
+        spread_count=0,
+        template_mode=auto_album.TEMPLATE_MODE_ALL,
+    )
+    assert spreads[0]["template_path"] == "/tmp/layout.jpg", spreads[0]["template_path"]
+
+    # Unknown modes fall back to psd_only.
+    assert auto_album.build_album_spreads(
+        [jpg], photos, slot_detector_fn=detector, spread_count=0, template_mode="nonsense"
+    ) == []
+
+
 def check_exporter():
     assert (exporter.SHEET_WIDTH_PX, exporter.SHEET_HEIGHT_PX) == (10800, 3600)
     assert callable(exporter.render_12x36_sheet)
@@ -545,6 +609,7 @@ def check_auto_album():
         photos=[{"id": "1", "path": "/tmp/p.jpg", "width": 4000, "height": 3000}],
         slot_detector_fn=lambda _p: [[0, 0, 5400, 3600], [5400, 0, 5400, 3600]],
         spread_count=1,
+        template_mode=auto_album.TEMPLATE_MODE_ALL,
     )
     assert len(spreads) == 1
     assert spreads[0]["template_path"] == "/tmp/t.png"
@@ -697,13 +762,14 @@ def check_auto_album_psd_first():
     )
     assert spreads[0]["template_path"] == "/tmp/small.psd", spreads[0]["template_path"]
 
-    # JPG is used only when no PSD has usable slots.
+    # JPG is used only when no PSD has usable slots (Prefer PSD mode).
     spreads = auto_album.build_album_spreads(
         [{"path": "/tmp/match.jpg"}, {"path": "/tmp/empty.psd"}],
         landscape_batch,
         slot_detector_fn=detector,
         spread_count=1,
         target_slots=8,
+        template_mode=auto_album.TEMPLATE_MODE_PREFER_PSD,
     )
     assert spreads[0]["template_path"] == "/tmp/match.jpg", spreads[0]["template_path"]
 
@@ -755,4 +821,5 @@ if __name__ == "__main__":
     check("auto_album matching", check_auto_album_matching)
     check("auto_album batch selection", check_auto_album_batch_selection)
     check("auto_album PSD-first", check_auto_album_psd_first)
+    check("auto_album template modes", check_template_modes)
     print("ALL_CORE_SMOKE_TESTS_PASSED")

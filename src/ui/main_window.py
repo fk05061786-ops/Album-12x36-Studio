@@ -36,7 +36,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.auto_album import SMART_CROP_ZOOM, build_album_spreads, plan_sheet_count
+from src.core.auto_album import (
+    SMART_CROP_ZOOM,
+    TEMPLATE_MODE_ALL,
+    TEMPLATE_MODE_LABELS,
+    TEMPLATE_MODE_PREFER_PSD,
+    TEMPLATE_MODE_PSD_ONLY,
+    build_album_spreads,
+    plan_sheet_count,
+)
 from src.core.exporter import export_project_sheets, render_12x36_sheet
 from src.core.photo_manager import scan_photos
 from src.core.recovery import (
@@ -138,6 +146,15 @@ class MainWindow(QMainWindow):
         self.auto_build_btn.setObjectName("primaryButton")
         self.auto_build_btn.clicked.connect(self.auto_build_album)
         self.toolbar.addWidget(self.auto_build_btn)
+        self.template_mode_combo = QComboBox()
+        for mode in (TEMPLATE_MODE_PSD_ONLY, TEMPLATE_MODE_PREFER_PSD, TEMPLATE_MODE_ALL):
+            self.template_mode_combo.addItem(TEMPLATE_MODE_LABELS[mode], mode)
+        saved_mode = str(self.prefs.get("template_selection_mode") or TEMPLATE_MODE_PSD_ONLY)
+        saved_index = self.template_mode_combo.findData(saved_mode)
+        self.template_mode_combo.setCurrentIndex(saved_index if saved_index >= 0 else 0)
+        self.template_mode_combo.setToolTip("Which templates Auto-Build may use")
+        self.template_mode_combo.currentIndexChanged.connect(self._on_template_mode_changed)
+        self.toolbar.addWidget(self.template_mode_combo)
         self.toolbar.addSeparator()
 
         file_actions = [
@@ -487,6 +504,12 @@ class MainWindow(QMainWindow):
     def _on_quality_changed(self, value: int) -> None:
         self.prefs["jpg_quality"] = int(value)
         save_preferences(self.prefs)
+
+    def _on_template_mode_changed(self, _index: int) -> None:
+        mode = self.template_mode_combo.currentData()
+        if mode:
+            self.prefs["template_selection_mode"] = str(mode)
+            save_preferences(self.prefs)
 
     # ---------- Project state ----------
 
@@ -1656,16 +1679,43 @@ class MainWindow(QMainWindow):
             except Exception:
                 return []
 
-        # Prefer true 12x36 templates so exported sheets are not distorted.
-        usable = [t for t in self.templates if t.get("is_12x36")] or self.templates
+        template_mode = str(self.template_mode_combo.currentData() or TEMPLATE_MODE_PSD_ONLY)
+        # Prefer true 12x36 templates within the pool the mode allows.
+        pool = self.templates
+        if template_mode in (TEMPLATE_MODE_PSD_ONLY, TEMPLATE_MODE_PREFER_PSD):
+            psd_templates = [
+                t for t in self.templates if Path(str(t.get("path") or "")).suffix.lower() == ".psd"
+            ]
+            if psd_templates:
+                pool = psd_templates
+        usable = [t for t in pool if t.get("is_12x36")] or pool
 
         try:
             # spread_count=0: create exactly the sheets the photos need (no empty padding).
             spreads = build_album_spreads(
-                usable, self.photos, slot_detector_fn=_slot_detector, spread_count=0
+                usable,
+                self.photos,
+                slot_detector_fn=_slot_detector,
+                spread_count=0,
+                template_mode=template_mode,
             )
         except Exception as exc:
             QMessageBox.critical(self, "Auto-Build Failed", str(exc))
+            return
+
+        if not spreads:
+            if template_mode == TEMPLATE_MODE_PSD_ONLY:
+                QMessageBox.warning(
+                    self,
+                    "Auto-Build Album",
+                    "No usable PSD templates were found, and PSD Only mode never falls "
+                    "back to JPG/PNG. Switch Template Mode to 'Prefer PSD, Allow JPG/PNG' "
+                    "or load PSD templates.",
+                )
+            else:
+                QMessageBox.information(
+                    self, "Auto-Build Album", "No templates with usable slots were found."
+                )
             return
 
         self.undo_stack.push(
@@ -1686,6 +1736,18 @@ class MainWindow(QMainWindow):
         )
         if short_sheets:
             message += f" - {short_sheets} sheet(s) had fewer slots than expected; extra sheets were added"
+        warnings = sorted(
+            {
+                str((s.get("auto_build") or {}).get("unsupported_template_warning") or "")
+                for s in spreads
+            }
+            - {""}
+        )
+        if warnings:
+            message += " - " + warnings[0]
+            self.auto_build_btn.setToolTip("\n".join(warnings))
+        else:
+            self.auto_build_btn.setToolTip("")
         self.statusBar().showMessage(message, 12000)
 
 

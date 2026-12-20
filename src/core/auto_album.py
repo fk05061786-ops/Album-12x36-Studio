@@ -20,6 +20,16 @@ REUSE_PENALTY_PSD = 0.0
 REUSE_PENALTY_OTHER = 3.0
 # Default photo window used to choose a template for the next sheet.
 DEFAULT_TARGET_SLOTS = 8
+# Template pool policies for Auto-Build.
+TEMPLATE_MODE_PSD_ONLY = "psd_only"
+TEMPLATE_MODE_PREFER_PSD = "prefer_psd"
+TEMPLATE_MODE_ALL = "all"
+TEMPLATE_MODES = (TEMPLATE_MODE_PSD_ONLY, TEMPLATE_MODE_PREFER_PSD, TEMPLATE_MODE_ALL)
+TEMPLATE_MODE_LABELS = {
+    TEMPLATE_MODE_PSD_ONLY: "PSD Only (Recommended)",
+    TEMPLATE_MODE_PREFER_PSD: "Prefer PSD, Allow JPG/PNG",
+    TEMPLATE_MODE_ALL: "Allow All Supported Templates",
+}
 # A small zoom gives pan room so detected faces can actually be framed.
 SMART_CROP_ZOOM = 1.05
 
@@ -257,39 +267,61 @@ def plan_sheet_count(photo_count: int, target_slots: int = DEFAULT_TARGET_SLOTS)
     return (count + slots - 1) // slots
 
 
-def _select_template(
+def _normalize_template_mode(mode: str | None) -> str:
+    key = str(mode or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if key in TEMPLATE_MODES:
+        return key
+    if key in ("psd", "psd_only_recommended", "only_psd"):
+        return TEMPLATE_MODE_PSD_ONLY
+    if key in ("prefer", "prefer_psd_allow_jpg_png", "prefer_psd"):
+        return TEMPLATE_MODE_PREFER_PSD
+    if key in ("any", "allow_all", "allow_all_supported_templates", "all_templates"):
+        return TEMPLATE_MODE_ALL
+    return TEMPLATE_MODE_PSD_ONLY
+
+
+def _template_pool(
     templates: list[dict[str, Any]],
     profiles: dict[str, dict[str, Any]],
-    window_photos: list[dict[str, Any]],
-    use_counts: dict[str, int],
-) -> int:
-    """Pick the template that best fits the next photo window.
-
-    Strict PSD-first: as soon as any PSD has usable slots, only PSDs are
-    considered - JPG/PNG templates are never mixed in, even when a PSD has fewer
-    slots than the batch (the leftover photos simply continue on the next sheet).
-    JPG/PNG is used only when no PSD at all has usable slots. Within the PSD pool,
-    fit (slot count, P/L mix, aspect ratios) decides, and PSDs may repeat while
-    they stay the best match instead of cycling through the folder.
-    """
-    if not window_photos:
-        psd_indexes = [
-            index
-            for index, template in enumerate(templates)
-            if _is_psd(template) and (profiles.get(template["path"]) or {}).get("slot_count", 0) > 0
-        ]
-        pool = psd_indexes or list(range(len(templates)))
-        return min(pool, key=lambda i: (use_counts.get(templates[i]["path"], 0), i))
-
-    window_portrait = sum(1 for p in window_photos if p["orientation"] == "portrait")
-    window_landscape = sum(1 for p in window_photos if p["orientation"] == "landscape")
-
+    template_mode: str,
+) -> list[int]:
+    """Indexes allowed to compete under the selected template policy."""
+    if template_mode == TEMPLATE_MODE_ALL:
+        return list(range(len(templates)))
     psd_indexes = [
         index
         for index, template in enumerate(templates)
         if _is_psd(template) and (profiles.get(template["path"]) or {}).get("slot_count", 0) > 0
     ]
-    pool: list[int] = psd_indexes or list(range(len(templates)))
+    if template_mode == TEMPLATE_MODE_PREFER_PSD:
+        return psd_indexes or list(range(len(templates)))
+    # psd_only never falls back to JPG/PNG.
+    return psd_indexes
+
+
+def _select_template(
+    templates: list[dict[str, Any]],
+    profiles: dict[str, dict[str, Any]],
+    window_photos: list[dict[str, Any]],
+    use_counts: dict[str, int],
+    template_mode: str = TEMPLATE_MODE_PSD_ONLY,
+) -> int:
+    """Pick the template that best fits the next photo window (or -1 if none).
+
+    The pool follows ``template_mode``: PSD Only considers only PSDs with usable
+    slots; Prefer PSD adds JPG/PNG only when no PSD has usable slots; Allow All
+    lets every supported template compete. Within the pool, fit (slot count,
+    P/L mix, aspect ratios) decides and PSDs may repeat while they stay best.
+    """
+    pool = _template_pool(templates, profiles, template_mode)
+    if not pool:
+        return -1
+
+    if not window_photos:
+        return min(pool, key=lambda i: (use_counts.get(templates[i]["path"], 0), i))
+
+    window_portrait = sum(1 for p in window_photos if p["orientation"] == "portrait")
+    window_landscape = sum(1 for p in window_photos if p["orientation"] == "landscape")
 
     def score(index: int) -> tuple[float, int]:
         template = templates[index]
@@ -340,24 +372,26 @@ def build_album_spreads(
     expected_slots: int | None = None,
     target_slots: int = DEFAULT_TARGET_SLOTS,
     smart_crop: bool = True,
+    template_mode: str = TEMPLATE_MODE_PSD_ONLY,
 ) -> list[Spread]:
     """Build spread dicts with batch-aware template selection.
 
     Photos are consumed in their original folder/filename order. For each sheet the
     next window of up to ``target_slots`` photos is scored against every template
     profile (slot count, portrait/landscape mix, aspect ratios) and the best-fitting
-    template - preferring ones not yet used in this build - is chosen. Photos are
-    matched to slots orientation-first, and sheets are added as needed so no photo is
-    silently dropped.
+    allowed template is chosen. ``template_mode`` controls the allowed pool: PSD Only
+    (default), Prefer PSD (JPG/PNG only when no PSD has slots) or Allow All.
 
     Returns spreads compatible with project_io/exporter:
     {"template_path": str, "placements": [{"photo_id","photo_path","box",...}],
      "auto_build": {"slot_count", "expected_slots", "slot_shortfall", "photos_placed",
                     "orientation_matches", "portrait_slots", "landscape_slots",
-                    "square_slots", "planned_sheets", "photo_total", "target_slots"}}
+                    "square_slots", "planned_sheets", "photo_total", "target_slots",
+                    "template_mode", "unsupported_template_warning"}}
     """
     normalized_templates = _normalize_templates(templates)
     normalized_photos = _normalize_photos(photos)
+    template_mode = _normalize_template_mode(template_mode)
     try:
         target_slots = max(1, int(target_slots))
     except Exception:
@@ -396,11 +430,39 @@ def build_album_spreads(
     other_paths = [t["path"] for t in normalized_templates if not _is_psd(t)]
     for path in psd_paths:
         ensure_boxes(path)
-    if not any(profile_template(ensure_boxes(path))["slot_count"] for path in psd_paths):
+    psd_with_slots = any(profile_template(ensure_boxes(path))["slot_count"] for path in psd_paths)
+    # Allow All needs every profile; the PSD modes only need non-PSD profiles for
+    # the documented fallback (Prefer PSD) - PSD Only never falls back.
+    if template_mode == TEMPLATE_MODE_ALL or (template_mode == TEMPLATE_MODE_PREFER_PSD and not psd_with_slots):
         for path in other_paths:
             ensure_boxes(path)
 
     profiles = {path: profile_template(boxes) for path, boxes in boxes_by_path.items()}
+
+    psd_with_slots = any(
+        _is_psd(t) and (profiles.get(t["path"]) or {}).get("slot_count", 0) > 0
+        for t in normalized_templates
+    )
+    if template_mode == TEMPLATE_MODE_PSD_ONLY and not psd_with_slots:
+        # Never silently fall back to JPG/PNG: report by returning no spreads.
+        return []
+
+    warning_parts: list[str] = []
+    if not psd_with_slots:
+        if template_mode == TEMPLATE_MODE_PREFER_PSD:
+            warning_parts.append("No usable PSD templates; JPG/PNG templates were used instead.")
+        elif template_mode == TEMPLATE_MODE_ALL:
+            warning_parts.append("No usable PSD templates; all supported templates competed.")
+    slotless_names = [
+        Path(path).name for path, profile in profiles.items() if profile["slot_count"] == 0
+    ]
+    if slotless_names:
+        shown = ", ".join(slotless_names[:5]) + ("..." if len(slotless_names) > 5 else "")
+        warning_parts.append(
+            f"{len(slotless_names)} template(s) have no detectable slots: {shown}"
+        )
+    template_warning = " ".join(warning_parts)
+
     detected_counts = [profile["slot_count"] for profile in profiles.values() if profile["slot_count"]]
     if expected_slots is not None:
         expected = max(1, int(expected_slots))
@@ -420,9 +482,16 @@ def build_album_spreads(
     max_spreads = max(spread_count, 0) + len(normalized_photos) + len(normalized_templates)
     while queue and len(spreads) < max_spreads:
         window = queue[:target_slots]
-        template = normalized_templates[
-            _select_template(normalized_templates, profiles, [normalized_photos[i] for i in window], template_use_counts)
-        ]
+        chosen = _select_template(
+            normalized_templates,
+            profiles,
+            [normalized_photos[i] for i in window],
+            template_use_counts,
+            template_mode,
+        )
+        if chosen < 0:
+            break
+        template = normalized_templates[chosen]
         boxes = boxes_by_path[template["path"]] or fallback
         # A template may expose more slots than the scoring window; allow filling them.
         candidates = queue[: max(target_slots, len(boxes))]
@@ -475,9 +544,12 @@ def build_album_spreads(
 
     # Honor an explicit minimum sheet count without dropping any photo.
     while len(spreads) < spread_count:
-        template = normalized_templates[
-            _select_template(normalized_templates, profiles, [], template_use_counts)
-        ]
+        chosen = _select_template(
+            normalized_templates, profiles, [], template_use_counts, template_mode
+        )
+        if chosen < 0:
+            break
+        template = normalized_templates[chosen]
         template_use_counts[template["path"]] = template_use_counts.get(template["path"], 0) + 1
         spreads.append({"template_path": template["path"], "placements": []})
         spread_used_sets.append(set())
@@ -519,6 +591,8 @@ def build_album_spreads(
             "planned_sheets": planned_sheets,
             "photo_total": len(normalized_photos),
             "target_slots": target_slots,
+            "template_mode": template_mode,
+            "unsupported_template_warning": template_warning,
         }
 
     for sheet_index, spread in enumerate(spreads, start=1):
@@ -545,4 +619,13 @@ def build_album_spreads(
     return spreads
 
 
-__all__ = ["build_album_spreads", "plan_sheet_count", "profile_template"]
+__all__ = [
+    "TEMPLATE_MODE_ALL",
+    "TEMPLATE_MODE_LABELS",
+    "TEMPLATE_MODE_PREFER_PSD",
+    "TEMPLATE_MODE_PSD_ONLY",
+    "TEMPLATE_MODES",
+    "build_album_spreads",
+    "plan_sheet_count",
+    "profile_template",
+]

@@ -12,8 +12,11 @@ from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QDoubleSpinBox,
     QFileDialog,
+    QFormLayout,
     QGroupBox,
     QGridLayout,
     QHBoxLayout,
@@ -1456,7 +1459,33 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Exported {result}", 5000)
         self._offer_open_folder(Path(path).parent)
 
+    def _prompt_export_options(self) -> tuple[str, str] | None:
+        """Compact dialog for export format and client name; None when cancelled."""
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Export All Sheets")
+        layout = QFormLayout(dialog)
+        format_combo = QComboBox()
+        format_combo.addItems(["JPEG", "PNG", "TIFF", "Multi-page PDF"])
+        name_edit = QLineEdit(str(self.project.get("name") or "album"))
+        name_edit.setPlaceholderText("Client / album name")
+        layout.addRow("Format", format_combo)
+        layout.addRow("Client name", name_edit)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addRow(buttons)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return None
+        formats = ["jpeg", "png", "tiff", "pdf"]
+        return formats[format_combo.currentIndex()], name_edit.text().strip()
+
     def export_all_sheets(self) -> None:
+        options = self._prompt_export_options()
+        if options is None:
+            return
+        export_format, client_name = options
         start = self.prefs.get("last_export_dir") or ""
         folder = QFileDialog.getExistingDirectory(self, "Export All Sheets", start)
         if not folder:
@@ -1471,9 +1500,11 @@ class MainWindow(QMainWindow):
         progress.setMinimumDuration(0)
         progress.setValue(0)
 
-        def on_progress(current: int, total: int, out_path: str) -> None:
+        def on_progress(current: int, total: int, message: str) -> None:
             progress.setMaximum(total)
-            progress.setLabelText(f"Exporting {current}/{total}\n{Path(out_path).name}")
+            # A path for sheet exports, a plain message while rendering PDF pages.
+            label = Path(message).name if Path(message).suffix else message
+            progress.setLabelText(f"Exporting {current}/{total}\n{label}")
             progress.setValue(current - 1)
             QApplication.processEvents()
             if progress.wasCanceled():
@@ -1485,6 +1516,8 @@ class MainWindow(QMainWindow):
                 folder,
                 progress_callback=on_progress,
                 quality=int(self.prefs.get("jpg_quality", 95)),
+                fmt=export_format,
+                client_name=client_name,
             )
             progress.setValue(len(spreads))
         except Exception as exc:
@@ -1497,7 +1530,9 @@ class MainWindow(QMainWindow):
 
         self.prefs["last_export_dir"] = folder
         save_preferences(self.prefs)
-        self.statusBar().showMessage(f"Exported {len(outputs)} sheets to {folder}", 5000)
+        self.statusBar().showMessage(
+            f"Exported {len(outputs)} validated {export_format.upper()} file(s) to {folder}", 6000
+        )
         self._offer_open_folder(Path(folder))
 
     def _offer_open_folder(self, folder: Path) -> None:

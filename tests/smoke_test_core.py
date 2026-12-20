@@ -324,6 +324,75 @@ def check_recovery():
         assert recovery.find_latest_recovery(directory) is None
 
 
+def check_export_formats():
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as td:
+        output = Path(td)
+        project = {
+            "name": 'Kapoor <Wedding>: "A/B"',
+            "spreads": [
+                {"template_path": "", "placements": []},
+                {"template_path": "", "placements": []},
+            ],
+        }
+        progress = []
+        paths = exporter.export_project_sheets(
+            project,
+            output,
+            progress_callback=lambda c, t, m: progress.append((c, t, m)),
+            quality=95,
+        )
+        assert len(paths) == 2, paths
+        assert [p.name for p in paths] == [
+            "Kapoor Wedding AB_sheet_01.jpg",
+            "Kapoor Wedding AB_sheet_02.jpg",
+        ], [p.name for p in paths]
+        assert progress == [(1, 2, str(paths[0])), (2, 2, str(paths[1]))], progress
+        for path in paths:
+            assert exporter.validate_exported_file(
+                path, expected_size=(10800, 3600), expected_format="JPEG"
+            )
+            with Image.open(path) as image:
+                assert image.format == "JPEG"
+                assert image.size == (10800, 3600)
+                assert tuple(round(v) for v in image.info["dpi"]) == (300, 300)
+                assert image.info.get("icc_profile"), "sRGB ICC profile missing"
+
+        png = exporter.export_project_sheets(project, output, fmt="png", client_name="Test")
+        assert png[0].name == "Test_sheet_01.png" and png[0].suffix == ".png"
+        with Image.open(png[0]) as image:
+            assert image.format == "PNG" and image.size == (10800, 3600)
+            assert tuple(round(v) for v in image.info["dpi"]) == (300, 300)
+
+        tiff = exporter.export_project_sheets(project, output, fmt="tif", client_name="Test")
+        assert tiff[0].name == "Test_sheet_01.tif"
+        with Image.open(tiff[0]) as image:
+            assert image.format == "TIFF" and image.size == (10800, 3600)
+            assert "lzw" in str(image.info.get("compression", "")).lower(), image.info.get("compression")
+            assert tuple(round(v) for v in image.info["dpi"]) == (300, 300)
+
+        pdf = exporter.export_project_sheets(project, output, fmt="pdf", client_name="Test")
+        assert len(pdf) == 1 and pdf[0].name == "Test_album.pdf"
+        assert exporter.validate_exported_file(pdf[0], expected_format="PDF", expected_pages=2)
+        assert not exporter.validate_exported_file(pdf[0], expected_format="PDF", expected_pages=3)
+
+        # Corrupt / incomplete files are rejected, never reported as successful.
+        corrupt = output / "corrupt.jpg"
+        corrupt.write_bytes(b"not an image")
+        assert not exporter.validate_exported_file(corrupt, expected_format="JPEG")
+        truncated = output / "truncated.jpg"
+        data = paths[0].read_bytes()
+        truncated.write_bytes(data[: len(data) // 2])
+        assert not exporter.validate_exported_file(truncated, expected_format="JPEG")
+
+        # Windows filename sanitization.
+        assert exporter.sanitize_client_name('  <>"A/B\\|?*  ') == "AB"
+        assert exporter.sanitize_client_name("") == "album"
+        assert exporter.sanitize_client_name("...") == "album"
+        assert exporter.sanitize_client_name("CON") == "_CON"
+
+
 def check_exporter():
     assert (exporter.SHEET_WIDTH_PX, exporter.SHEET_HEIGHT_PX) == (10800, 3600)
     assert callable(exporter.render_12x36_sheet)
@@ -537,6 +606,7 @@ if __name__ == "__main__":
     check("psd_compositor", check_psd_compositor)
     check("recovery", check_recovery)
     check("exporter layer order", check_exporter_layer_order)
+    check("export formats", check_export_formats)
     check("exporter", check_exporter)
     check("smart_crop", check_smart_crop)
     check("auto_album", check_auto_album)

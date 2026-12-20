@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import logging
+import os
+import re
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -8,11 +11,34 @@ from src.core.photo_manager import open_photo
 
 SHEET_WIDTH_PX = 10800   # 36 inches * 300 DPI
 SHEET_HEIGHT_PX = 3600   # 12 inches * 300 DPI
+SHEET_DPI = 300
 MAX_ZOOM = 4.0
 
 logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[int, int, str], None]
+
+EXPORT_FORMATS = ("jpeg", "png", "tiff", "pdf")
+_FORMAT_ALIASES = {
+    "jpg": "jpeg",
+    "jpeg": "jpeg",
+    "png": "png",
+    "tif": "tiff",
+    "tiff": "tiff",
+    "pdf": "pdf",
+}
+_FORMAT_EXTENSIONS = {"jpeg": ".jpg", "png": ".png", "tiff": ".tif", "pdf": ".pdf"}
+_FORMAT_PIL_NAMES = {"jpeg": "JPEG", "png": "PNG", "tiff": "TIFF", "pdf": "PDF"}
+_INVALID_FILENAME_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+_WINDOWS_RESERVED_NAMES = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+class ExportError(RuntimeError):
+    """Raised when an export cannot be written or fails post-write validation."""
 
 
 def _load_pil():
@@ -131,19 +157,163 @@ def _apply_template(canvas, template_path: str | Path, Image) -> Any | None:
     return None
 
 
-def render_12x36_sheet(
-    template_path: str,
-    photo_placements: list[dict],
-    output_path: str,
-    quality: int = 95,
+def normalize_format(fmt: str | None) -> str:
+    """Map jpg/tif/... aliases to one of EXPORT_FORMATS."""
+    key = str(fmt or "jpeg").strip().lower().lstrip(".")
+    normalized = _FORMAT_ALIASES.get(key)
+    if normalized is None:
+        raise ValueError(
+            f"Unsupported export format: {fmt!r} (use {', '.join(EXPORT_FORMATS)})"
+        )
+    return normalized
+
+
+def sanitize_client_name(name: str | None) -> str:
+    """Safe Windows filename stem for a client/project name."""
+    cleaned = _INVALID_FILENAME_CHARS.sub("", str(name or ""))
+    cleaned = cleaned.strip().strip(".").strip()
+    if not cleaned:
+        return "album"
+    if cleaned.upper().split(".")[0] in _WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned[:80]
+
+
+def srgb_profile_bytes() -> bytes | None:
+    """Embedded sRGB ICC profile bytes when Pillow's ImageCms is available."""
+    try:
+        from PIL import ImageCms
+    except ImportError:
+        return None
+    try:
+        return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    except Exception:
+        return None
+
+
+def _pdf_page_count(path: Path) -> int:
+    data = path.read_bytes()
+    if not data.startswith(b"%PDF"):
+        raise ValueError("not a PDF file")
+    return len(re.findall(rb"/Type\s*/Page(?!s)", data))
+
+
+def validate_exported_file(
+    path: str | Path,
+    expected_size: tuple[int, int] | None = None,
+    expected_format: str | None = None,
+    expected_pages: int | None = None,
+    expected_dpi: int | None = SHEET_DPI,
+) -> bool:
+    """True only for a complete, readable export with the expected geometry."""
+    target = Path(path)
+    try:
+        if not target.is_file() or target.stat().st_size <= 0:
+            return False
+        fmt = str(expected_format or "").upper()
+        if fmt == "PDF":
+            pages = _pdf_page_count(target)
+            return expected_pages is None or pages == int(expected_pages)
+        from PIL import Image
+
+        with Image.open(target) as image:
+            if fmt and image.format != fmt:
+                return False
+            if expected_size is not None and tuple(image.size) != tuple(expected_size):
+                return False
+            if expected_dpi is not None:
+                dpi = image.info.get("dpi")
+                if not dpi:
+                    return False
+                if abs(float(dpi[0]) - expected_dpi) > 1.0 or abs(float(dpi[1]) - expected_dpi) > 1.0:
+                    return False
+            # Full decode: truncated pixel data raises here instead of passing.
+            image.load()
+        return True
+    except Exception:
+        return False
+
+
+def _atomic_save(
+    final_path: Path,
+    save: Callable[[Path], None],
+    expected_format: str,
+    expected_size: tuple[int, int] | None = None,
+    expected_pages: int | None = None,
 ) -> Path:
-    Image, ImageOps = _load_pil()
+    """Write to a temp file, validate it, then os.replace into the final path."""
+    final_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(
+        prefix=final_path.stem + ".", suffix=".tmp" + final_path.suffix, dir=str(final_path.parent)
+    )
+    os.close(fd)
+    temp = Path(temp_name)
+    try:
+        save(temp)
+        if not validate_exported_file(
+            temp,
+            expected_size=expected_size,
+            expected_format=expected_format,
+            expected_pages=expected_pages,
+        ):
+            raise ExportError(f"Export validation failed for {final_path.name}")
+        os.replace(temp, final_path)
+    except Exception:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        raise
+    return final_path
+
+
+def _save_raster(canvas, final_path: Path, fmt: str, quality: int) -> Path:
+    pil_name = _FORMAT_PIL_NAMES[fmt]
+    icc_profile = srgb_profile_bytes()
+    options: dict[str, Any] = {"dpi": (SHEET_DPI, SHEET_DPI)}
+    if icc_profile:
+        options["icc_profile"] = icc_profile
+    if fmt == "jpeg":
+        options["quality"] = max(70, min(100, int(quality or 95)))
+        # 4:4:4 keeps fine print text and detail crisp.
+        options["subsampling"] = 0
+    elif fmt == "tiff":
+        options["compression"] = "tiff_lzw"
+
+    def save(temp: Path) -> None:
+        canvas.save(temp, pil_name, **options)
+
+    return _atomic_save(
+        final_path, save, pil_name, expected_size=(SHEET_WIDTH_PX, SHEET_HEIGHT_PX)
+    )
+
+
+def _save_pdf(pages: list, final_path: Path) -> Path:
+    if not pages:
+        raise ExportError("No pages to export")
+
+    def save(temp: Path) -> None:
+        first, rest = pages[0], pages[1:]
+        first.save(
+            temp,
+            "PDF",
+            resolution=float(SHEET_DPI),
+            save_all=True,
+            append_images=rest,
+        )
+
+    return _atomic_save(final_path, save, "PDF", expected_pages=len(pages))
+
+
+def _render_spread(spread: dict, Image, ImageOps):
+    template_path = spread.get("template_path", "") if isinstance(spread, dict) else ""
+    placements = spread.get("placements", []) if isinstance(spread, dict) else []
     canvas = Image.new("RGB", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), (255, 255, 255))
-
     # Template artwork is the base layer; photos go between base and foreground.
-    foreground = _apply_template(canvas, template_path, Image)
-
-    for item in photo_placements:
+    foreground = _apply_template(canvas, template_path or "", Image)
+    for item in placements:
+        if not isinstance(item, dict):
+            continue
         photo_path = item.get("photo_path") or item.get("path")
         box = item.get("box")
         if not photo_path or not box or len(box) != 4:
@@ -162,16 +332,24 @@ def render_12x36_sheet(
             if fitted is not None:
                 photo, (px, py), _ = fitted
                 canvas.paste(photo, (px, py))
-
     if foreground is not None:
         # Frames, borders, text and ornaments sit above the client photos.
         canvas.paste(foreground, (0, 0), mask=foreground)
+    return canvas
 
-    out = Path(output_path)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    q = max(70, min(100, int(quality or 95)))
-    canvas.save(out, "JPEG", quality=q, dpi=(300, 300))
-    return out
+
+def render_12x36_sheet(
+    template_path: str,
+    photo_placements: list[dict],
+    output_path: str,
+    quality: int = 95,
+) -> Path:
+    """Render one spread to a validated 10800x3600 @ 300 DPI JPEG."""
+    Image, ImageOps = _load_pil()
+    canvas = _render_spread(
+        {"template_path": template_path, "placements": photo_placements}, Image, ImageOps
+    )
+    return _save_raster(canvas, Path(output_path), "jpeg", quality)
 
 
 def export_project_sheets(
@@ -179,56 +357,59 @@ def export_project_sheets(
     output_dir: str | Path,
     progress_callback: ProgressCallback | None = None,
     quality: int = 95,
+    fmt: str = "jpeg",
+    client_name: str | None = None,
 ) -> list[Path]:
-    """Export every spread in a project to a 300 DPI 12x36 JPG sheet."""
+    """Export every spread as JPEG/PNG/TIFF sheets or one multi-page PDF.
+
+    Files are validated after writing and only then moved into place, so a
+    returned path is always a complete 10800x3600 @ 300 DPI export.
+    """
+    export_format = normalize_format(fmt)
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
 
-    spreads = project_data.get("spreads", []) or []
-    exported: list[Path] = []
+    spreads = [s for s in (project_data.get("spreads") or []) if isinstance(s, dict)]
+    if not spreads:
+        return []
+    client = sanitize_client_name(client_name or project_data.get("name") or "album")
+    Image, ImageOps = _load_pil()
     total = len(spreads)
+
+    if export_format == "pdf":
+        pages = []
+        for index, spread in enumerate(spreads, start=1):
+            if progress_callback:
+                progress_callback(index, total, f"Rendering PDF page {index}/{total}")
+            pages.append(_render_spread(spread, Image, ImageOps))
+        pdf_path = output / f"{client}_album.pdf"
+        if progress_callback:
+            progress_callback(total, total, str(pdf_path))
+        _save_pdf(pages, pdf_path)
+        return [pdf_path]
+
+    exported: list[Path] = []
     for index, spread in enumerate(spreads, start=1):
-        template_path = spread.get("template_path", "") if isinstance(spread, dict) else ""
-        placements = spread.get("placements", []) if isinstance(spread, dict) else []
-        out_path = output / f"sheet_{index:02d}.jpg"
+        out_path = output / f"{client}_sheet_{index:02d}{_FORMAT_EXTENSIONS[export_format]}"
         if progress_callback:
             progress_callback(index, total, str(out_path))
-        Image, ImageOps = _load_pil()
-        canvas = Image.new("RGB", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), (255, 255, 255))
-        # Template artwork is the base layer; photos go between base and foreground.
-        foreground = _apply_template(canvas, template_path or "", Image)
-        for item in placements:
-            photo_path = item.get("photo_path") or item.get("path")
-            box = item.get("box")
-            if not photo_path or not box or len(box) != 4:
-                continue
-            with open_photo(photo_path) as img:
-                fitted = _fit_placement(
-                    img,
-                    box,
-                    item.get("zoom", 1.0),
-                    item.get("pan_x", 0.0),
-                    item.get("pan_y", 0.0),
-                    item.get("rotation", 0.0),
-                    Image,
-                    ImageOps,
-                )
-                if fitted is not None:
-                    photo, (px, py), _ = fitted
-                    canvas.paste(photo, (px, py))
-        if foreground is not None:
-            canvas.paste(foreground, (0, 0), mask=foreground)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        q = max(70, min(100, int(quality or 95)))
-        canvas.save(out_path, "JPEG", quality=q, dpi=(300, 300))
+        canvas = _render_spread(spread, Image, ImageOps)
+        _save_raster(canvas, out_path, export_format, quality)
         exported.append(out_path)
     return exported
 
 
 __all__ = [
-    "SHEET_WIDTH_PX",
+    "EXPORT_FORMATS",
+    "ExportError",
+    "SHEET_DPI",
     "SHEET_HEIGHT_PX",
+    "SHEET_WIDTH_PX",
     "MAX_ZOOM",
-    "render_12x36_sheet",
     "export_project_sheets",
+    "normalize_format",
+    "render_12x36_sheet",
+    "sanitize_client_name",
+    "srgb_profile_bytes",
+    "validate_exported_file",
 ]

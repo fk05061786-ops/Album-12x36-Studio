@@ -49,3 +49,62 @@ Result: ALL 8 TASKS COMPLETE.
 - Updated `src/core/exporter.py` to accept optional JPG quality (PySide6-free).
 - Verification (Termux/headless): `python3 -m py_compile $(find src tests -name '*.py' -print | sort)` => `COMPILE_ALL_OK`; `python3 tests/smoke_test_core.py` => `ALL_CORE_SMOKE_TESTS_PASSED`.
 - GUI runtime not launched (Termux/proot constraint; PySide6 not installed here).
+
+## FINAL_PART3_SMART_CROP_REPORT
+
+### A. Scope
+- Implemented Smart Face-Aware Cropping without changing the 12×36 in / 300 DPI print contract.
+- Preserved Parts 1–2: Manual Slot Editor and JSON overrides, PSD layer order and compositing, EXIF orientation, strict PSD-first Auto-Build, strict clipping, QFont fix, and dark/light themes.
+
+### B. Files Changed
+- `src/core/smart_crop.py` (new): PySide6-free face detection, lazy optional dependencies, path cache, EXIF-aware open, and pan computation.
+- `src/core/auto_album.py`: applies Smart Crop during Auto-Build when faces are found; default placement remains unchanged.
+- `src/ui/main_window.py`: adds the `Smart Crop` button and selected-slot handler.
+- `src/ui/canvas_view.py`: aligns preview crop geometry with exporter crop math.
+- `tests/smoke_test_core.py`: adds `smart_crop` import plus fallback, off-center pan, and non-square-slot checks.
+- `NIGHT_REPORT.md`: this A–J report.
+
+### C. Behavior
+- Face detection prefers OpenCV Haar cascades, then MediaPipe, then falls back to no faces when detectors or Pillow are unavailable.
+- Auto-Build uses `SMART_CROP_ZOOM = 1.05`; without faces it keeps `(1.0, 0.0, 0.0)`.
+- The UI button preserves current rotation, uses the larger of current zoom and `SMART_CROP_ZOOM`, updates placement `zoom`, `pan_x`, `pan_y`, and `box`, then refreshes the canvas and inspector.
+- No faces yields `"No faces found; crop unchanged"`; detector failure is reported without aborting the app.
+
+### D. Crop Math
+- `src/core/exporter.py` was left unchanged as the reference: fit to slot, then fit to `round(slot * zoom)`, then crop by clamped `round(pan)`.
+- `CanvasView.set_photo_in_slot()` now fits with `KeepAspectRatioByExpanding`, center-crops to the exact zoomed target, then crops the slot using rounded and clamped pan.
+- Placement keys remain `zoom`, `pan_x`, `pan_y`, `rotation`, and `box`; no schema migration was added.
+
+### E. Backward Compatibility
+- Existing project JSON files without Smart Crop metadata load unchanged; Smart Crop is an optional build-time and UI action, not a required field.
+- `src/core/*` remains free of PySide6 imports.
+- No original client photos or template files were modified.
+- No commit or push was performed.
+
+### F. Validation
+- `python3 -m py_compile $(find src tests -name '*.py' -print | sort)` => `COMPILE_ALL_OK`.
+- `python3 tests/smoke_test_core.py` => `PASS no PySide6 at import`, `PASS template_loader`, `PASS photo_manager`, `PASS project_io`, `PASS slot_detector`, `PASS exporter`, `PASS smart_crop`, `PASS auto_album`, `ALL_CORE_SMOKE_TESTS_PASSED`.
+- Smart Crop import/fallback check => `SMART_CROP_IMPORT_OK`, `[]`, `PAN (400, 90)`.
+- Smoke pan checks => `(0, 0)`, `(400, 90)`, and `(500, 538)` for the non-square slot case.
+- `git diff --check` produced no output and exited successfully.
+- Final `git status --short`: modified `src/core/auto_album.py`, `src/ui/canvas_view.py`, `src/ui/main_window.py`, `tests/smoke_test_core.py`, `NIGHT_REPORT.md`; untracked `src/core/smart_crop.py`.
+- Final tracked diff stat: `NIGHT_REPORT.md` 59 +, `src/core/auto_album.py` 33 +/3 -, `src/ui/canvas_view.py` 21 +/6 -, `src/ui/main_window.py` 69 +/6 -, `tests/smoke_test_core.py` 14 +/1 -; 5 files changed, 181 insertions(+), 15 deletions(-).
+
+### G. Manual QA (Pending on Windows)
+- Required sequence: "open off-center portrait/group photo, click Smart Crop, check canvas and exported JPG, adjust manual pan/zoom, click Reset Fit, save/reopen project."
+- Not performed here: Termux/proot constraint forbids GUI launch and Windows runtime verification.
+
+### H. Limitations
+- `cv2`, `mediapipe`, and `PIL` are unavailable in this environment; detector quality and face-selection behavior cannot be verified locally.
+- PySide6 is importable here, but no GUI window was launched.
+- `tests/qt_slot_editor_check.py` does not exist; no Qt interaction test was added.
+- Two delegated attempts failed to start with `ProviderModelNotFoundError`; the work was completed directly without installing packages or opening a GUI.
+
+### I. Risks
+- On Windows without OpenCV/MediaPipe, Smart Crop will report no faces and leave crops unchanged.
+- Real group/portrait framing and export parity still require the Windows manual QA sequence in section G.
+- Unverified detector results are not evidence of cropping quality; only headless compile, smoke, and deterministic pan checks passed.
+
+### J. Status
+- Part 3 Smart Crop implementation is headless-complete and smoke-verified.
+- Windows manual QA remains pending; do not mark the user-visible feature accepted until section G is executed.

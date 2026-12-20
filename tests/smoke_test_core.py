@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.core import (  # noqa: E402
     auto_album,
+    color_management,
     exporter,
     photo_manager,
     psd_compositor,
@@ -364,6 +365,7 @@ def check_export_formats():
         with Image.open(png[0]) as image:
             assert image.format == "PNG" and image.size == (10800, 3600)
             assert tuple(round(v) for v in image.info["dpi"]) == (300, 300)
+            assert image.info.get("icc_profile")
 
         tiff = exporter.export_project_sheets(project, output, fmt="tif", client_name="Test")
         assert tiff[0].name == "Test_sheet_01.tif"
@@ -371,6 +373,7 @@ def check_export_formats():
             assert image.format == "TIFF" and image.size == (10800, 3600)
             assert "lzw" in str(image.info.get("compression", "")).lower(), image.info.get("compression")
             assert tuple(round(v) for v in image.info["dpi"]) == (300, 300)
+            assert image.info.get("icc_profile")
 
         pdf = exporter.export_project_sheets(project, output, fmt="pdf", client_name="Test")
         assert len(pdf) == 1 and pdf[0].name == "Test_album.pdf"
@@ -391,6 +394,89 @@ def check_export_formats():
         assert exporter.sanitize_client_name("") == "album"
         assert exporter.sanitize_client_name("...") == "album"
         assert exporter.sanitize_client_name("CON") == "_CON"
+
+
+def check_color_management():
+    import io
+
+    from PIL import Image, ImageCms
+
+    cm = color_management
+    srgb_bytes = cm.get_srgb_profile_bytes()
+    assert srgb_bytes
+    srgb_profile = ImageCms.ImageCmsProfile(io.BytesIO(srgb_bytes))
+
+    # inspect: untagged
+    untagged = Image.new("RGB", (16, 8), (120, 60, 30))
+    info = cm.inspect_icc_profile(untagged)
+    assert info["has_profile"] is False and info["warnings"], info
+
+    # inspect: sRGB tagged
+    tagged = Image.new("RGB", (16, 8), (120, 60, 30))
+    tagged.info["icc_profile"] = srgb_bytes
+    info = cm.inspect_icc_profile(tagged)
+    assert info["has_profile"] is True, info
+    assert "srgb" in info["description"].lower(), info
+    assert info["color_space"].upper() == "RGB", info
+
+    # Already-sRGB images skip the transform entirely.
+    converted = cm.convert_to_srgb(tagged)
+    assert converted is tagged
+
+    # Untagged RGB is treated as sRGB and tagged for export.
+    converted = cm.convert_to_srgb(untagged)
+    assert converted.mode == "RGB"
+    assert converted.info.get("icc_profile") == srgb_bytes
+
+    # Non-sRGB profile (LAB generated via ImageCms) converts to sRGB.
+    lab_profile = ImageCms.ImageCmsProfile(ImageCms.createProfile("LAB"))
+    rgb = Image.new("RGB", (16, 8), (200, 40, 60))
+    lab = ImageCms.profileToProfile(rgb, srgb_profile, lab_profile, outputMode="LAB")
+    lab.info["icc_profile"] = lab_profile.tobytes()
+    assert cm.inspect_icc_profile(lab)["color_space"].strip().upper() == "LAB"
+    converted = cm.convert_to_srgb(lab)
+    assert converted.mode == "RGB"
+    assert converted.info.get("icc_profile") == srgb_bytes
+    expected = ImageCms.profileToProfile(lab, lab_profile, srgb_profile, outputMode="RGB")
+    actual_px = converted.getpixel((8, 4))
+    expected_px = expected.getpixel((8, 4))
+    assert all(abs(a - b) <= 2 for a, b in zip(actual_px, expected_px)), (actual_px, expected_px)
+
+    # CMYK is never treated as raw RGB.
+    import logging
+
+    logging.disable(logging.WARNING)  # expected fallback warnings are asserted below
+    converted = cm.convert_to_srgb(Image.new("CMYK", (16, 8), (0, 0, 0, 0)))
+    assert converted.mode == "RGB" and converted.getpixel((8, 4)) == (255, 255, 255)
+    warnings = " ".join(converted.info.get("color_warnings") or [])
+    assert "CMYK" in warnings and "fallback" in warnings, warnings
+    dark = cm.convert_to_srgb(Image.new("CMYK", (4, 4), (0, 0, 0, 255)))
+    assert max(dark.getpixel((1, 1))) < 10, dark.getpixel((1, 1))
+
+    # Corrupt ICC bytes fall back safely with a warning.
+    corrupt = Image.new("RGB", (16, 8), (30, 60, 90))
+    corrupt.info["icc_profile"] = b"definitely not a profile"
+    assert cm.inspect_icc_profile(corrupt)["warnings"]
+    converted = cm.convert_to_srgb(corrupt)
+    assert converted.mode == "RGB"
+    assert converted.info.get("icc_profile") == srgb_bytes
+    assert converted.info.get("color_warnings"), converted.info
+    logging.disable(logging.NOTSET)
+
+    # open_photo() colour-manages but never modifies the source file.
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "photo.jpg"
+        Image.new("RGB", (20, 10), (200, 40, 60)).save(path, "JPEG", icc_profile=srgb_bytes)
+        before = path.read_bytes()
+        photo = photo_manager.open_photo(path)
+        try:
+            assert photo.mode == "RGB"
+            assert photo.info.get("icc_profile") == srgb_bytes
+        finally:
+            photo.close()
+        raw = photo_manager.open_photo(path, convert_color=False)
+        raw.close()
+        assert path.read_bytes() == before
 
 
 def check_exporter():
@@ -606,6 +692,7 @@ if __name__ == "__main__":
     check("psd_compositor", check_psd_compositor)
     check("recovery", check_recovery)
     check("exporter layer order", check_exporter_layer_order)
+    check("color_management", check_color_management)
     check("export formats", check_export_formats)
     check("exporter", check_exporter)
     check("smart_crop", check_smart_crop)

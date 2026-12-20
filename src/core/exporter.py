@@ -180,15 +180,10 @@ def sanitize_client_name(name: str | None) -> str:
 
 
 def srgb_profile_bytes() -> bytes | None:
-    """Embedded sRGB ICC profile bytes when Pillow's ImageCms is available."""
-    try:
-        from PIL import ImageCms
-    except ImportError:
-        return None
-    try:
-        return ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
-    except Exception:
-        return None
+    """Embedded sRGB ICC profile bytes (single source: color_management)."""
+    from src.core.color_management import get_srgb_profile_bytes
+
+    return get_srgb_profile_bytes()
 
 
 def _pdf_page_count(path: Path) -> int:

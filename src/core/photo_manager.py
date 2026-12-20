@@ -37,8 +37,12 @@ def _iter_photo_files(root: Path, recursive: bool) -> list[Path]:
     )
 
 
-def open_photo(path: str | Path):
-    """Open a photo with its EXIF orientation applied. Caller must close the result."""
+def open_photo(path: str | Path, convert_color: bool = True):
+    """Open a photo with EXIF orientation applied (and sRGB colour by default).
+
+    The source file is only read - never modified. Caller must close the result.
+    Pass ``convert_color=False`` to keep the original embedded colour profile.
+    """
     from PIL import Image, ImageOps
 
     img = Image.open(path)
@@ -49,7 +53,17 @@ def open_photo(path: str | Path):
         oriented = img
     if oriented is not img:
         img.close()
-    return oriented
+    if not convert_color:
+        return oriented
+    try:
+        from src.core.color_management import convert_to_srgb
+
+        converted = convert_to_srgb(oriented)
+    except Exception:
+        return oriented
+    if converted is not oriented:
+        oriented.close()
+    return converted
 
 
 def _open_oriented_image(path: Path):

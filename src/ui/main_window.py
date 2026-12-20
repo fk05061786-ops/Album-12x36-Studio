@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 
 from PySide6.QtCore import QSize, Qt, QUrl
-from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QKeySequence, QPixmap
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QKeySequence, QPixmap, QUndoStack
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -36,10 +36,23 @@ from src.core.exporter import export_project_sheets, render_12x36_sheet
 from src.core.photo_manager import scan_photos
 from src.core.smart_crop import compute_smart_crop_pan, detect_faces, open_photo
 from src.core.slot_detector import detect_slots
-from src.core.slot_overrides import delete_slot_override, has_slot_override, save_slot_override
+from src.core.slot_overrides import (
+    has_slot_override,
+    load_slot_override,
+    validate_slots,
+)
 from src.core.template_loader import scan_templates
 from src.ui.canvas_view import CanvasView
 from src.ui.theme import apply_theme
+from src.ui.undo_commands import (
+    InsertSheetCommand,
+    MoveSheetCommand,
+    PlacementCommand,
+    RemoveSheetCommand,
+    ReplaceSpreadsCommand,
+    SlotLayoutCommand,
+    SlotOverrideCommand,
+)
 from src.utils.preferences import load_preferences, save_preferences
 from src.utils.project_io import (
     create_new_project,
@@ -64,6 +77,8 @@ class MainWindow(QMainWindow):
         self.current_spread = 0
         self.selected_slot = -1
         self._slot_baseline: list[list[int]] = []
+        self._last_slot_boxes: list[list[int]] | None = None
+        self.undo_stack = QUndoStack(self)
 
         self._build_actions()
         self._build_ui()
@@ -80,6 +95,17 @@ class MainWindow(QMainWindow):
         self.toolbar.setIconSize(QSize(16, 16))
         self.toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.toolbar)
+
+        self.undo_action = self.undo_stack.createUndoAction(self, "Undo")
+        self.undo_action.setShortcut(QKeySequence.StandardKey.Undo)
+        self.redo_action = self.undo_stack.createRedoAction(self, "Redo")
+        self.redo_action.setShortcut(QKeySequence("Ctrl+Y"))
+        for action in (self.undo_action, self.redo_action):
+            self.toolbar.addAction(action)
+        self.toolbar.addSeparator()
+
+        self.undo_stack.indexChanged.connect(self._on_undo_index_changed)
+        self._on_undo_index_changed(self.undo_stack.index())
 
         self.auto_build_btn = QPushButton("Auto-Build Album")
         self.auto_build_btn.setObjectName("primaryButton")
@@ -108,6 +134,10 @@ class MainWindow(QMainWindow):
             self.toolbar.addAction(action)
             self.menu_file.addAction(action)
 
+        self.menu_edit = self.menuBar().addMenu("Edit")
+        self.menu_edit.addAction(self.undo_action)
+        self.menu_edit.addAction(self.redo_action)
+
         self.menu_view = self.menuBar().addMenu("View")
         theme_group = QActionGroup(self)
         theme_group.setExclusive(True)
@@ -131,6 +161,12 @@ class MainWindow(QMainWindow):
         self._action_clear_slot.setShortcut(QKeySequence(Qt.Key.Key_Delete))
         self._action_clear_slot.triggered.connect(self.clear_selected_slot)
         self.addAction(self._action_clear_slot)
+
+    def _on_undo_index_changed(self, _index: int) -> None:
+        undo_text = self.undo_stack.undoText()
+        redo_text = self.undo_stack.redoText()
+        self.undo_action.setToolTip(f"Undo {undo_text}" if undo_text else "Nothing to undo")
+        self.redo_action.setToolTip(f"Redo {redo_text}" if redo_text else "Nothing to redo")
 
     def _build_ui(self) -> None:
         splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -223,6 +259,8 @@ class MainWindow(QMainWindow):
             ("Add Sheet", self.add_sheet),
             ("Duplicate Sheet", self.duplicate_sheet),
             ("Delete Sheet", self.delete_sheet),
+            ("Move ◀", self.move_sheet_left),
+            ("Move ▶", self.move_sheet_right),
         ):
             btn = QPushButton(text)
             btn.clicked.connect(callback)
@@ -504,6 +542,7 @@ class MainWindow(QMainWindow):
         # Never invent a preset grid: when detection finds nothing, show the art only.
         slots = detect_slots(path, fallback=False)
         self.canvas.set_slots(slots)
+        self._last_slot_boxes = self.canvas.slot_boxes()
         # keep existing placements where possible (same slot count); trim extras
         spread = self._ensure_spread()
         placements = [p for p in (spread.get("placements") or []) if isinstance(p, dict) and int(p.get("slot_index", -1)) < len(slots)]
@@ -632,6 +671,7 @@ class MainWindow(QMainWindow):
         self._restore_canvas_placements()
         self.selected_slot = -1
         self.canvas.select_slot(-1)
+        self._last_slot_boxes = self.canvas.slot_boxes()
         self._sync_inspector()
 
     def _restore_canvas_placements(self) -> None:
@@ -645,32 +685,96 @@ class MainWindow(QMainWindow):
                 self.canvas.set_photo_in_slot(slot_index, photo_path, placement)
 
     def add_sheet(self) -> None:
-        self.project.setdefault("spreads", []).append({"template_path": "", "placements": []})
-        self.current_spread = len(self.project["spreads"]) - 1
-        self._refresh_spread_strip()
-        self._select_spread(self.current_spread)
+        index = len(self.project.get("spreads") or [])
+        self.undo_stack.push(
+            InsertSheetCommand(self, index, {"template_path": "", "placements": []}, "Add sheet")
+        )
         self.statusBar().showMessage("Sheet added", 2000)
 
     def duplicate_sheet(self) -> None:
-        spread = dict(self._ensure_spread())
-        spread["placements"] = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict)]
-        spreads = self.project.setdefault("spreads", [])
-        spreads.insert(self.current_spread + 1, json.loads(json.dumps(spread)))
-        self.current_spread += 1
-        self._refresh_spread_strip()
-        self._select_spread(self.current_spread)
+        source = json.loads(json.dumps(self._ensure_spread()))
+        self.undo_stack.push(
+            InsertSheetCommand(self, self.current_spread + 1, source, "Duplicate sheet")
+        )
         self.statusBar().showMessage("Sheet duplicated", 2000)
 
     def delete_sheet(self) -> None:
-        spreads = self.project.setdefault("spreads", [])
+        spreads = self.project.get("spreads") or []
         if len(spreads) <= 1:
             self.statusBar().showMessage("At least one sheet is required", 3000)
             return
-        del spreads[self.current_spread]
-        self.current_spread = max(0, self.current_spread - 1)
+        self.undo_stack.push(RemoveSheetCommand(self, self.current_spread, "Delete sheet"))
+        self.statusBar().showMessage("Sheet deleted", 2000)
+
+    def move_sheet_left(self) -> None:
+        if self.current_spread > 0:
+            self.undo_stack.push(MoveSheetCommand(self, self.current_spread, self.current_spread - 1))
+            self.statusBar().showMessage("Sheet moved", 2000)
+
+    def move_sheet_right(self) -> None:
+        spreads = self.project.get("spreads") or []
+        if self.current_spread < len(spreads) - 1:
+            self.undo_stack.push(MoveSheetCommand(self, self.current_spread, self.current_spread + 1))
+            self.statusBar().showMessage("Sheet moved", 2000)
+
+    # ---------- Undo / redo helpers ----------
+
+    def _refresh_after_command(self, spread_index: int, keep_slot: int | None = None) -> None:
+        """Clamp the spread index and refresh every dependent widget."""
+        spreads = self.project.get("spreads") or []
+        if spreads:
+            self.current_spread = max(0, min(int(spread_index), len(spreads) - 1))
+        else:
+            self.current_spread = 0
         self._refresh_spread_strip()
         self._select_spread(self.current_spread)
-        self.statusBar().showMessage("Sheet deleted", 2000)
+        if keep_slot is not None and 0 <= keep_slot < self.canvas.slot_count():
+            self.selected_slot = keep_slot
+            self.canvas.select_slot(keep_slot)
+        self._refresh_photo_list()
+        self._sync_inspector()
+
+    def _apply_placement_state(
+        self, spread_index: int, slot_index: int, placement: dict | None
+    ) -> None:
+        spreads = self.project.get("spreads") or []
+        if not 0 <= spread_index < len(spreads):
+            return
+        spread = spreads[spread_index]
+        placements = [
+            dict(p)
+            for p in (spread.get("placements") or [])
+            if isinstance(p, dict) and int(p.get("slot_index", -1)) != slot_index
+        ]
+        if placement is not None:
+            placements.append(dict(placement))
+        placements.sort(key=lambda p: int(p.get("slot_index", 0)))
+        spread["placements"] = placements
+        if spread_index != self.current_spread:
+            return
+        if placement is None:
+            self.canvas.clear_slot_photo(slot_index)
+        else:
+            self.canvas.refresh_slot_from_placement(slot_index, placement)
+        self._refresh_photo_list()
+        self._sync_inspector()
+
+    def _apply_slot_layout_state(self, spread_index: int, boxes: list[list[int]]) -> None:
+        if spread_index != self.current_spread:
+            return
+        boxes = [list(box) for box in boxes]
+        self.canvas.restore_slots(boxes)
+        self.canvas.clear_slot_edit_history()
+        self._last_slot_boxes = boxes
+        spread = self._ensure_spread()
+        spread["placements"] = [
+            p
+            for p in (spread.get("placements") or [])
+            if isinstance(p, dict) and int(p.get("slot_index", -1)) < len(boxes)
+        ]
+        self._restore_canvas_placements()
+        self._refresh_photo_list()
+        self._sync_inspector()
 
     # ---------- Canvas interactions ----------
 
@@ -699,10 +803,14 @@ class MainWindow(QMainWindow):
         self.canvas.select_slot(slot)
         self._assign_photo_to_slot(slot, photo_path, keep_existing_adjustments=False)
 
+    def _placement_for_slot(self, slot_index: int) -> dict | None:
+        for placement in self._ensure_spread().get("placements", []) or []:
+            if isinstance(placement, dict) and int(placement.get("slot_index", -1)) == slot_index:
+                return dict(placement)
+        return None
+
     def _assign_photo_to_slot(self, slot_index: int, photo_path: str, keep_existing_adjustments: bool) -> None:
-        spread = self._ensure_spread()
-        placements = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict)]
-        existing = next((p for p in placements if int(p.get("slot_index", -1)) == slot_index), None)
+        existing = self._placement_for_slot(slot_index)
         zoom = float(existing.get("zoom", 1.0)) if existing and keep_existing_adjustments else 1.0
         pan_x = float(existing.get("pan_x", 0.0)) if existing and keep_existing_adjustments else 0.0
         pan_y = float(existing.get("pan_y", 0.0)) if existing and keep_existing_adjustments else 0.0
@@ -717,13 +825,12 @@ class MainWindow(QMainWindow):
             "pan_y": pan_y,
             "rotation": rotation,
         }
-        kept = [p for p in placements if int(p.get("slot_index", -1)) != slot_index]
-        kept.append(placement)
-        kept.sort(key=lambda p: int(p.get("slot_index", 0)))
-        self._sync_spread_placements(kept)
-        self.canvas.set_photo_in_slot(slot_index, photo_path, placement)
-        self._refresh_photo_list()
-        self._sync_inspector()
+        self._apply_placement_state(self.current_spread, slot_index, placement)
+        self.undo_stack.push(
+            PlacementCommand(
+                self, self.current_spread, slot_index, existing, placement, "Place photo"
+            )
+        )
         self.statusBar().showMessage(f"Placed {Path(photo_path).name} in slot {slot_index + 1}", 2500)
 
     def _slot_box(self, slot_index: int) -> list[int]:
@@ -775,10 +882,18 @@ class MainWindow(QMainWindow):
         self._sync_inspector()
 
     def _on_canvas_slots_changed(self, boxes: list) -> None:
+        after = [list(box) for box in boxes]
+        before = self._last_slot_boxes
+        self._last_slot_boxes = after
         self.selected_slot = self.canvas.selected_slot()
         self._sync_inspector()
+        if before is None or before == after:
+            return
+        self.undo_stack.push(SlotLayoutCommand(self, self.current_spread, before, after))
+        # The global stack is authoritative; drop the canvas-local history.
+        self.canvas.clear_slot_edit_history()
         self.statusBar().showMessage(
-            f"Slot layout changed ({len(boxes)} slots) - click Save Slot Layout to keep it", 4000
+            f"Slot layout changed ({len(after)} slots) - click Save Slot Layout to keep it", 4000
         )
 
     def _sync_slot_spins(self) -> None:
@@ -814,22 +929,25 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("No template on this sheet", 3000)
             return
         boxes = self.canvas.slot_boxes()
-        try:
-            save_slot_override(template_path, boxes)
-        except ValueError as exc:
-            QMessageBox.warning(self, "Save Slot Layout", str(exc))
+        if not validate_slots(boxes):
+            QMessageBox.warning(self, "Save Slot Layout", "No valid slots to save.")
             return
-        except OSError as exc:
-            QMessageBox.critical(self, "Save Slot Layout", f"Could not save layout: {exc}")
-            return
-        # Keep photo assignments: match each placement's old box to the new slot
-        # layout; placements whose slot disappeared are dropped.
         spread = self._ensure_spread()
-        placements = self._remap_placements(
-            spread.get("placements") or [], self._slot_baseline or boxes, boxes
+        before_placements = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict)]
+        after_placements = self._remap_placements(
+            before_placements, self._slot_baseline or boxes, boxes
         )
-        self._sync_spread_placements(placements)
-        self._select_spread(self.current_spread)
+        self.undo_stack.push(
+            SlotOverrideCommand(
+                self,
+                template_path,
+                load_slot_override(template_path),
+                boxes,
+                before_placements,
+                after_placements,
+                "Save slot layout",
+            )
+        )
         self.statusBar().showMessage(f"Saved {len(boxes)} slots for {Path(template_path).name}", 6000)
 
     @staticmethod
@@ -889,15 +1007,26 @@ class MainWindow(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        delete_slot_override(template_path)
         raw = detect_slots(template_path, fallback=False, use_overrides=False)
         spread = self._ensure_spread()
-        placements = self._remap_placements(
-            spread.get("placements") or [], self._slot_baseline or raw, raw
+        before_placements = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict)]
+        after_placements = self._remap_placements(
+            before_placements, self._slot_baseline or raw, raw
         )
-        self._sync_spread_placements(placements)
-        self._select_spread(self.current_spread)
-        self.statusBar().showMessage(f"Reset to auto-detect: {len(raw)} slots for {Path(template_path).name}", 5000)
+        self.undo_stack.push(
+            SlotOverrideCommand(
+                self,
+                template_path,
+                load_slot_override(template_path),
+                None,
+                before_placements,
+                after_placements,
+                "Reset slot layout",
+            )
+        )
+        self.statusBar().showMessage(
+            f"Reset to auto-detect: {len(raw)} slots for {Path(template_path).name}", 5000
+        )
 
     # ---------- Inspector ----------
 
@@ -940,20 +1069,34 @@ class MainWindow(QMainWindow):
         self._sync_slot_spins()
 
     def _apply_inspector_changes(self) -> None:
+        self._commit_inspector_changes(mergeable=True)
+
+    def _commit_inspector_changes(self, mergeable: bool) -> None:
         if self.selected_slot < 0:
             return
-        spread = self._ensure_spread()
-        placements = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict)]
-        for p in placements:
-            if int(p.get("slot_index", -1)) == self.selected_slot:
-                p["zoom"] = float(self.zoom_spin.value())
-                p["pan_x"] = float(self.pan_x_spin.value())
-                p["pan_y"] = float(self.pan_y_spin.value())
-                p["rotation"] = float(self.rotate_spin.value())
-                p["box"] = self._slot_box(self.selected_slot)
-                self._sync_spread_placements(placements)
-                self.canvas.refresh_slot_from_placement(self.selected_slot, p)
-                break
+        current = self._placement_for_slot(self.selected_slot)
+        if current is None:
+            return
+        updated = dict(current)
+        updated["zoom"] = float(self.zoom_spin.value())
+        updated["pan_x"] = float(self.pan_x_spin.value())
+        updated["pan_y"] = float(self.pan_y_spin.value())
+        updated["rotation"] = float(self.rotate_spin.value())
+        updated["box"] = self._slot_box(self.selected_slot)
+        if updated == current:
+            return
+        self._apply_placement_state(self.current_spread, self.selected_slot, updated)
+        self.undo_stack.push(
+            PlacementCommand(
+                self,
+                self.current_spread,
+                self.selected_slot,
+                current,
+                updated,
+                "Adjust photo",
+                mergeable=mergeable,
+            )
+        )
 
     def _on_slot_context_action(self, slot_index: int, action_name: str) -> None:
         self.selected_slot = slot_index
@@ -968,30 +1111,41 @@ class MainWindow(QMainWindow):
     def reset_selected_slot(self) -> None:
         if self.selected_slot < 0:
             return
-        spread = self._ensure_spread()
-        placements = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict)]
-        for p in placements:
-            if int(p.get("slot_index", -1)) == self.selected_slot:
-                p["zoom"] = 1.0
-                p["pan_x"] = 0.0
-                p["pan_y"] = 0.0
-                p["rotation"] = 0.0
-                p["box"] = self._slot_box(self.selected_slot)
-                self._sync_spread_placements(placements)
-                self.canvas.refresh_slot_from_placement(self.selected_slot, p)
-                self._sync_inspector()
-                self.statusBar().showMessage("Slot reset to fit", 2000)
-                return
+        current = self._placement_for_slot(self.selected_slot)
+        if current is None:
+            return
+        updated = dict(current)
+        updated.update(
+            {
+                "zoom": 1.0,
+                "pan_x": 0.0,
+                "pan_y": 0.0,
+                "rotation": 0.0,
+                "box": self._slot_box(self.selected_slot),
+            }
+        )
+        if updated == current:
+            return
+        self._apply_placement_state(self.current_spread, self.selected_slot, updated)
+        self.undo_stack.push(
+            PlacementCommand(
+                self, self.current_spread, self.selected_slot, current, updated, "Reset photo fit"
+            )
+        )
+        self._sync_inspector()
+        self.statusBar().showMessage("Slot reset to fit", 2000)
 
     def rotate_selected_slot(self) -> None:
         if self.selected_slot < 0:
             return
         current = int(self.rotate_spin.value()) if self.rotate_spin.isEnabled() else 0
         self.rotate_spin.setEnabled(True)
+        self.rotate_spin.blockSignals(True)
         self.rotate_spin.setValue((current + 90) % 360)
         if self.rotate_spin.value() > 180:
             self.rotate_spin.setValue(self.rotate_spin.value() - 360)
-        self._apply_inspector_changes()
+        self.rotate_spin.blockSignals(False)
+        self._commit_inspector_changes(mergeable=False)
         self.statusBar().showMessage("Slot rotated 90°", 1500)
 
     def smart_crop_selected_slot(self) -> None:
@@ -1031,29 +1185,39 @@ class MainWindow(QMainWindow):
             zoom=zoom,
             rotation=rotation,
         )
-        spread = self._ensure_spread()
-        placements = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict)]
-        for p in placements:
-            if int(p.get("slot_index", -1)) == self.selected_slot:
-                p["zoom"] = zoom
-                p["pan_x"] = float(pan_x)
-                p["pan_y"] = float(pan_y)
-                p["box"] = box
-                self._sync_spread_placements(placements)
-                self.canvas.refresh_slot_from_placement(self.selected_slot, p)
-                self._sync_inspector()
-                self.statusBar().showMessage("Smart Crop applied", 2500)
-                return
+        updated = dict(current)
+        updated.update(
+            {
+                "zoom": zoom,
+                "pan_x": float(pan_x),
+                "pan_y": float(pan_y),
+                "box": box,
+            }
+        )
+        if updated != current:
+            self._apply_placement_state(self.current_spread, self.selected_slot, updated)
+            self.undo_stack.push(
+                PlacementCommand(
+                    self, self.current_spread, self.selected_slot, current, updated, "Smart crop"
+                )
+            )
+        self._sync_inspector()
+        self.statusBar().showMessage("Smart Crop applied", 2500)
 
     def clear_selected_slot(self) -> None:
         if self.selected_slot < 0:
             return
-        spread = self._ensure_spread()
-        placements = [dict(p) for p in (spread.get("placements") or []) if isinstance(p, dict) and int(p.get("slot_index", -1)) != self.selected_slot]
-        self._sync_spread_placements(placements)
-        self.canvas.clear_slot_photo(self.selected_slot)
-        self._refresh_photo_list()
-        self._sync_inspector()
+        current = self._placement_for_slot(self.selected_slot)
+        if current is None:
+            self.canvas.clear_slot_photo(self.selected_slot)
+            self._sync_inspector()
+            return
+        self._apply_placement_state(self.current_spread, self.selected_slot, None)
+        self.undo_stack.push(
+            PlacementCommand(
+                self, self.current_spread, self.selected_slot, current, None, "Clear slot"
+            )
+        )
         self.statusBar().showMessage("Slot cleared", 2000)
 
     # ---------- Project actions ----------
@@ -1062,6 +1226,8 @@ class MainWindow(QMainWindow):
         self.project = create_new_project()
         self.current_spread = 0
         self.selected_slot = -1
+        self._last_slot_boxes = None
+        self.undo_stack.clear()
         self._refresh_spread_strip()
         self._select_spread(0)
         self._refresh_photo_list()
@@ -1079,6 +1245,9 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Open Project Failed", str(exc))
             return
         self.current_spread = 0
+        self.selected_slot = -1
+        self._last_slot_boxes = None
+        self.undo_stack.clear()
         missing = validate_missing_paths(self.project)
         self._refresh_spread_strip()
         self._select_spread(0)
@@ -1213,12 +1382,14 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "Auto-Build Failed", str(exc))
             return
 
-        self.project.setdefault("spreads", [])
-        self.project["spreads"] = spreads
-        self.current_spread = 0
-        self._refresh_spread_strip()
-        self._select_spread(0)
-        self._refresh_photo_list()
+        self.undo_stack.push(
+            ReplaceSpreadsCommand(
+                self,
+                self.project.get("spreads") or [],
+                spreads,
+                "Auto-Build album",
+            )
+        )
 
         slot_counts = [int((s.get("auto_build") or {}).get("slot_count", 0)) for s in spreads]
         short_sheets = sum(1 for s in spreads if (s.get("auto_build") or {}).get("slot_shortfall"))

@@ -250,6 +250,14 @@ class CanvasView(QGraphicsView):
         self._redo_stack.clear()
         self._rebuild_slots(boxes)
 
+    def restore_slots(self, boxes: list[list[int]]) -> None:
+        """Rebuild slots without recording local undo (the global QUndoStack owns history)."""
+        self._rebuild_slots(boxes, fit=False)
+
+    def clear_slot_edit_history(self) -> None:
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+
     def _rebuild_slots(self, boxes: list[list[int]], fit: bool = True) -> None:
         for slot in self._slots:
             self._scene.removeItem(slot)

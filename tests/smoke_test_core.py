@@ -479,6 +479,60 @@ def check_color_management():
         assert path.read_bytes() == before
 
 
+def check_recursive_photo_scan():
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td) / "shoot"
+        (root / "sub1" / "sub2").mkdir(parents=True)
+        Image.new("RGB", (60, 40), (200, 50, 50)).save(root / "a.jpg")
+        Image.new("RGB", (40, 60), (50, 200, 50)).save(root / "sub1" / "b.jpg")
+        Image.new("RGB", (30, 30), (50, 50, 200)).save(root / "sub1" / "sub2" / "c.png")
+        cache = Path(td) / "cache"
+
+        flat = photo_manager.scan_photos(root, cache_dir=cache)
+        assert [p["name"] for p in flat] == ["a"], flat
+        assert flat[0]["relative_folder"] == "", flat[0]
+
+        progress = []
+        nested = photo_manager.scan_photos(
+            root,
+            cache_dir=cache,
+            recursive=True,
+            progress_callback=lambda c, t, p: progress.append((c, t, Path(p).name)),
+        )
+        assert [p["name"] for p in nested] == ["a", "b", "c"], [p["name"] for p in nested]
+        assert {p["name"]: p["relative_folder"] for p in nested} == {
+            "a": "",
+            "b": "sub1",
+            "c": "sub1/sub2",
+        }, [p["relative_folder"] for p in nested]
+        assert progress == [(1, 3, "a.jpg"), (2, 3, "b.jpg"), (3, 3, "c.png")], progress
+
+        # Missing / unreadable folder returns an empty list instead of crashing.
+        assert photo_manager.scan_photos(Path(td) / "missing", cache_dir=cache, recursive=True) == []
+
+        # Duplicate paths are suppressed and a walk error does not abort the scan.
+        import logging
+
+        original_walk = photo_manager.os.walk
+
+        def fake_walk(top, onerror=None):
+            if onerror is not None:
+                onerror(PermissionError("denied"))
+            yield str(root), ["sub1"], ["a.jpg", "a.jpg"]
+            yield str(root / "sub1"), [], ["b.jpg"]
+
+        photo_manager.os.walk = fake_walk
+        logging.disable(logging.WARNING)  # the skipped-folder warning is expected
+        try:
+            files = photo_manager._iter_photo_files(root, True)
+        finally:
+            logging.disable(logging.NOTSET)
+            photo_manager.os.walk = original_walk
+        assert [p.name for p in files] == ["a.jpg", "b.jpg"], files
+
+
 def check_exporter():
     assert (exporter.SHEET_WIDTH_PX, exporter.SHEET_HEIGHT_PX) == (10800, 3600)
     assert callable(exporter.render_12x36_sheet)
@@ -686,6 +740,7 @@ if __name__ == "__main__":
     check("no PySide6 at import", check_no_pyside)
     check("template_loader", check_template_loader)
     check("photo_manager", check_photo_manager)
+    check("recursive photo scan", check_recursive_photo_scan)
     check("project_io", check_project_io)
     check("slot_detector", check_slot_detector)
     check("slot_overrides", check_slot_overrides)

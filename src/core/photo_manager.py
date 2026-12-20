@@ -1,11 +1,17 @@
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
-SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".tif", ".tiff"}
+SUPPORTED_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp", ".bmp", ".tif", ".tiff"}
 DEFAULT_THUMB_MAX_SIZE = (360, 360)
+
+ProgressCallback = Callable[[int, int, str], None]
+
+logger = logging.getLogger(__name__)
 
 
 def _photo_id(path: Path) -> str:
@@ -26,15 +32,39 @@ def _orientation(width: int, height: int) -> str:
     return "square"
 
 
+def _path_key(path: Path) -> str:
+    """Normalized path key used to suppress duplicate photos."""
+    resolved = str(path.resolve())
+    return resolved.casefold() if os.name == "nt" else resolved
+
+
 def _iter_photo_files(root: Path, recursive: bool) -> list[Path]:
+    """Deterministic photo file list; unreadable folders are logged and skipped."""
+    files: list[Path] = []
     if recursive:
-        candidates = (p for p in root.rglob("*") if p.is_file())
+        def _on_error(exc: OSError) -> None:
+            logger.warning("Skipping unreadable photo folder: %s", exc)
+
+        for dirpath, _dirnames, filenames in os.walk(root, onerror=_on_error):
+            base = Path(dirpath)
+            for name in filenames:
+                candidate = base / name
+                if candidate.suffix.lower() in SUPPORTED_EXTENSIONS:
+                    files.append(candidate)
     else:
-        candidates = (p for p in root.iterdir() if p.is_file())
-    return sorted(
-        (p for p in candidates if p.suffix.lower() in SUPPORTED_EXTENSIONS),
-        key=lambda p: str(p.relative_to(root)).lower(),
-    )
+        try:
+            candidates = list(root.iterdir())
+        except OSError as exc:
+            logger.warning("Cannot read photo folder %s: %s", root, exc)
+            candidates = []
+        files = [
+            p for p in candidates if p.is_file() and p.suffix.lower() in SUPPORTED_EXTENSIONS
+        ]
+
+    unique: dict[str, Path] = {}
+    for path in sorted(files, key=lambda p: str(p.relative_to(root)).lower()):
+        unique.setdefault(_path_key(path), path)
+    return list(unique.values())
 
 
 def open_photo(path: str | Path, convert_color: bool = True):
@@ -97,20 +127,35 @@ def scan_photos(
     cache_dir: str | Path = "cache",
     thumb_max_size: tuple[int, int] = DEFAULT_THUMB_MAX_SIZE,
     recursive: bool = False,
+    progress_callback: ProgressCallback | None = None,
 ) -> list[dict[str, Any]]:
     """Scan a folder for client photos and return photo info dicts.
 
-    Each dict contains: id, name, path, width, height, orientation, thumbnail.
-    Thumbnails are cached as low-res JPEGs in cache_dir. EXIF orientation is
-    respected so rotated camera photos display correctly.
+    Each dict contains: id, name, path, width, height, orientation,
+    relative_folder ("" for the root, "Haldi/Selects" style otherwise), thumbnail.
+    Thumbnails are cached as low-res JPEGs in cache_dir. EXIF orientation and
+    colour management are applied. With ``recursive=True`` nested folders are
+    walked safely (unreadable directories are skipped) and duplicate paths are
+    suppressed. ``progress_callback(current, total, path)`` is optional.
     """
     root = Path(folder)
     cache = Path(cache_dir)
     if not root.exists() or not root.is_dir():
         return []
 
+    files = _iter_photo_files(root, recursive)
+    total = len(files)
     photos: list[dict[str, Any]] = []
-    for path in _iter_photo_files(root, recursive):
+    for current, path in enumerate(files, start=1):
+        if progress_callback is not None:
+            progress_callback(current, total, str(path))
+
+        try:
+            relative_folder = path.parent.relative_to(root).as_posix()
+        except ValueError:
+            relative_folder = ""
+        if relative_folder == ".":
+            relative_folder = ""
         info: dict[str, Any] = {
             "id": _photo_id(path),
             "name": path.stem,
@@ -118,6 +163,7 @@ def scan_photos(
             "width": None,
             "height": None,
             "orientation": "square",
+            "relative_folder": relative_folder,
             "thumbnail": None,
         }
 

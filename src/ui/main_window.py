@@ -91,6 +91,7 @@ class MainWindow(QMainWindow):
         self.photos: list[dict] = []
         self.current_spread = 0
         self.selected_slot = -1
+        self._photo_folder = ""
         self._slot_baseline: list[list[int]] = []
         self._last_slot_boxes: list[list[int]] | None = None
         self._force_dirty = False
@@ -298,7 +299,15 @@ class MainWindow(QMainWindow):
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(8, 8, 8, 8)
         right_layout.setSpacing(6)
-        right_layout.addLayout(self._folder_row("Client Photo Folder", self.choose_photo_folder))
+        photo_folder_row = self._folder_row("Client Photo Folder", self.choose_photo_folder)
+        self.include_subfolders_check = QCheckBox("Include Subfolders")
+        self.include_subfolders_check.setToolTip(
+            "Scan nested folders (Haldi, Sangeet, Wedding, ...) inside the client folder"
+        )
+        self.include_subfolders_check.setChecked(bool(self.prefs.get("include_subfolders", False)))
+        self.include_subfolders_check.toggled.connect(self._on_include_subfolders_toggled)
+        photo_folder_row.addWidget(self.include_subfolders_check)
+        right_layout.addLayout(photo_folder_row)
         photo_head = QHBoxLayout()
         photo_head.addWidget(QLabel("Photos"))
         self.photo_count_label = QLabel("Photos: 0 total | Used: 0 | Remaining: 0")
@@ -607,12 +616,50 @@ class MainWindow(QMainWindow):
             save_preferences(self.prefs)
             self.load_photos(path)
 
+    def _on_include_subfolders_toggled(self, checked: bool) -> None:
+        self.prefs["include_subfolders"] = bool(checked)
+        save_preferences(self.prefs)
+        if self._photo_folder:
+            # Immediate feedback: re-scan the folder that is already loaded.
+            self.load_photos(self._photo_folder)
+
     def load_photos(self, folder: str) -> None:
-        self.photos = scan_photos(folder)
+        self._photo_folder = str(folder)
+        recursive = self.include_subfolders_check.isChecked()
+        progress = QProgressDialog("Scanning photos...", "Cancel", 0, 0, self)
+        progress.setWindowTitle("Loading Photos")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(400)
+        progress.setAutoClose(False)
+
+        def on_progress(current: int, total: int, path: str) -> None:
+            progress.setMaximum(total)
+            progress.setLabelText(f"Loading photo {current}/{total}\n{Path(path).name}")
+            progress.setValue(current - 1)
+            QApplication.processEvents()
+            if progress.wasCanceled():
+                raise RuntimeError("Photo scan cancelled")
+
+        try:
+            self.photos = scan_photos(
+                folder, recursive=recursive, progress_callback=on_progress
+            )
+        except RuntimeError:
+            progress.close()
+            self.statusBar().showMessage("Photo scan cancelled", 4000)
+            return
+        except Exception as exc:
+            progress.close()
+            QMessageBox.critical(self, "Photo Scan Failed", str(exc))
+            return
+        progress.setValue(progress.maximum())
+        progress.close()
         self._refresh_photo_list()
         planned = plan_sheet_count(len(self.photos))
+        scope = "including subfolders" if recursive else "top folder only"
         self.statusBar().showMessage(
-            f"Loaded {len(self.photos)} photos - {planned} sheets planned at 8/sheet", 6000
+            f"Loaded {len(self.photos)} photos ({scope}) - {planned} sheets planned at 8/sheet",
+            6000,
         )
 
     def _used_photo_paths(self) -> set[str]:
@@ -658,7 +705,11 @@ class MainWindow(QMainWindow):
             label = f"✓ {name}" if is_used else name
             list_item = QListWidgetItem(icon, label)
             list_item.setData(Qt.ItemDataRole.UserRole, item)
-            tip = path + ("\nStatus: used in project" if is_used else "\nStatus: remaining")
+            tip = path
+            relative_folder = str(item.get("relative_folder") or "")
+            if relative_folder:
+                tip += f"\nFolder: {relative_folder}"
+            tip += "\nStatus: used in project" if is_used else "\nStatus: remaining"
             list_item.setToolTip(tip)
             if is_used:
                 list_item.setForeground(Qt.GlobalColor.gray)

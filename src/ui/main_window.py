@@ -323,6 +323,21 @@ class MainWindow(QMainWindow):
         photo_head.addWidget(self.remaining_only_check)
         right_layout.addLayout(photo_head)
 
+        photo_filter_row = QHBoxLayout()
+        photo_filter_row.setSpacing(6)
+        self.photo_search = QLineEdit()
+        self.photo_search.setPlaceholderText("Search photos...")
+        self.photo_search.setClearButtonEnabled(True)
+        self.photo_search.textChanged.connect(self._refresh_photo_list)
+        self.photo_sort = QComboBox()
+        self.photo_sort.addItems(
+            ["Order: Folder", "Name (A–Z)", "Name (Z–A)", "Remaining First", "Used First"]
+        )
+        self.photo_sort.currentTextChanged.connect(self._refresh_photo_list)
+        photo_filter_row.addWidget(self.photo_search, 1)
+        photo_filter_row.addWidget(self.photo_sort)
+        right_layout.addLayout(photo_filter_row)
+
         self.photo_list = QListWidget()
         self.photo_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.photo_list.setViewMode(QListWidget.ViewMode.IconMode)
@@ -684,36 +699,66 @@ class MainWindow(QMainWindow):
         self._refresh_photo_list()
 
     def _refresh_photo_list(self) -> None:
-        self.photo_list.clear()
         used = self._used_photo_paths()
+        query = (self.photo_search.text() or "").strip().lower()
         hide_used = self.hide_used_check.isChecked()
         remaining_only = self.remaining_only_check.isChecked()
         total = len(self.photos)
         used_count = sum(1 for item in self.photos if str(Path(str(item.get("path") or ""))) in used)
+        # Counter reflects the whole project, never the filtered view.
         self.photo_count_label.setText(
             f"Photos: {total} total | Used: {used_count} | Remaining: {total - used_count}"
         )
-        for item in self.photos:
+
+        entries: list[tuple[int, dict, str, str, bool, str]] = []
+        for order_index, item in enumerate(self.photos):
             path = str(item.get("path") or "")
-            name = str(item.get("name") or Path(path).name)
-            norm = str(Path(path))
-            is_used = norm in used
+            filename = Path(path).name
+            name = str(item.get("name") or Path(path).stem or filename)
+            is_used = str(Path(path)) in used
             if is_used and (hide_used or remaining_only):
                 continue
-            thumb = str(item.get("thumbnail") or "")
-            icon = QIcon(thumb) if thumb and Path(thumb).exists() else QIcon()
-            label = f"✓ {name}" if is_used else name
-            list_item = QListWidgetItem(icon, label)
-            list_item.setData(Qt.ItemDataRole.UserRole, item)
-            tip = path
             relative_folder = str(item.get("relative_folder") or "")
-            if relative_folder:
-                tip += f"\nFolder: {relative_folder}"
-            tip += "\nStatus: used in project" if is_used else "\nStatus: remaining"
-            list_item.setToolTip(tip)
-            if is_used:
-                list_item.setForeground(Qt.GlobalColor.gray)
-            self.photo_list.addItem(list_item)
+            if query:
+                haystack = f"{name} {filename} {relative_folder}".lower()
+                if query not in haystack:
+                    continue
+            entries.append((order_index, item, name, path, is_used, relative_folder))
+
+        sort_index = self.photo_sort.currentIndex()
+        if sort_index == 1:  # Name A-Z
+            entries.sort(key=lambda entry: (entry[2].lower(), entry[0]))
+        elif sort_index == 2:  # Name Z-A
+            entries.sort(key=lambda entry: (entry[2].lower(), entry[0]), reverse=True)
+        elif sort_index == 3:  # Remaining first
+            entries.sort(key=lambda entry: (entry[4], entry[0]))
+        elif sort_index == 4:  # Used first
+            entries.sort(key=lambda entry: (not entry[4], entry[0]))
+        # sort_index == 0 keeps the deterministic scan/folder order.
+
+        self.photo_list.setUpdatesEnabled(False)
+        try:
+            self.photo_list.clear()
+            icon_cache: dict[str, QIcon] = {}
+            for _order, item, name, path, is_used, relative_folder in entries:
+                thumb = str(item.get("thumbnail") or "")
+                icon = icon_cache.get(thumb)
+                if icon is None:
+                    icon = QIcon(thumb) if thumb and Path(thumb).exists() else QIcon()
+                    icon_cache[thumb] = icon
+                label = f"✓ {name}" if is_used else name
+                list_item = QListWidgetItem(icon, label)
+                list_item.setData(Qt.ItemDataRole.UserRole, item)
+                tip = path
+                if relative_folder:
+                    tip += f"\nFolder: {relative_folder}"
+                tip += "\nStatus: used in project" if is_used else "\nStatus: remaining"
+                list_item.setToolTip(tip)
+                if is_used:
+                    list_item.setForeground(Qt.GlobalColor.gray)
+                self.photo_list.addItem(list_item)
+        finally:
+            self.photo_list.setUpdatesEnabled(True)
 
     # ---------- Spreads ----------
 

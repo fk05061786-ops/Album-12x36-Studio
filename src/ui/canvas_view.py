@@ -158,6 +158,7 @@ class CanvasView(QGraphicsView):
     photo_dropped = Signal(int, str)
     slot_context_action = Signal(int, str)  # slot_index, action_name
     slots_changed = Signal(list)  # emitted after add/delete/move/resize/undo/redo
+    photo_panned = Signal(int, float, float)  # slot_index, pan_x, pan_y (drag finished)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -182,6 +183,7 @@ class CanvasView(QGraphicsView):
 
         self._slots: list[SlotRectItem] = []
         self._photo_items: dict[int, QGraphicsPixmapItem] = {}
+        self._photo_sources: dict[int, QPixmap] = {}
         self._slot_placements: dict[int, dict] = {}
         self._guide_items: list[QGraphicsItem] = []
         self._show_guides = False
@@ -196,6 +198,10 @@ class CanvasView(QGraphicsView):
         self._drag_snapshot: list[list[int]] = []
         self._undo_stack: list[list[list[int]]] = []
         self._redo_stack: list[list[list[int]]] = []
+        # Drag-to-pan state (normal mode, over a placed photo).
+        self._pan_drag_slot = -1
+        self._pan_drag_start = QPointF()
+        self._pan_drag_origin = (0.0, 0.0)
         self.set_slots([])
 
     def scene_rect(self) -> QRectF:
@@ -297,6 +303,7 @@ class CanvasView(QGraphicsView):
         for item in self._photo_items.values():
             self._scene.removeItem(item)
         self._photo_items.clear()
+        self._photo_sources.clear()
         self._slot_placements.clear()
         self._selected_slot = -1
 
@@ -461,9 +468,12 @@ class CanvasView(QGraphicsView):
         item = self._slots.pop(index)
         self._scene.removeItem(item)
         self._photo_items.pop(index, None)
+        self._photo_sources.pop(index, None)
         self._slot_placements.pop(index, None)
         for key in sorted(k for k in self._photo_items if k > index):
             self._photo_items[key - 1] = self._photo_items.pop(key)
+        for key in sorted(k for k in self._photo_sources if k > index):
+            self._photo_sources[key - 1] = self._photo_sources.pop(key)
         for key in sorted(k for k in self._slot_placements if k > index):
             self._slot_placements[key - 1] = self._slot_placements.pop(key)
         for new_index, slot in enumerate(self._slots):
@@ -547,25 +557,42 @@ class CanvasView(QGraphicsView):
         pixmap = _pixmap_from_photo(image_path)
         if pixmap.isNull():
             return
-        old = self._photo_items.get(slot_index)
-        if old is not None:
-            self._scene.removeItem(old)
-
-        rect = self._slots[slot_index].rect()
         placement_data = dict(placement or {})
-        zoom = max(1.0, min(MAX_ZOOM, float(placement_data.get("zoom", 1.0) or 1.0)))
-        pan_x = float(placement_data.get("pan_x", 0.0) or 0.0)
-        pan_y = float(placement_data.get("pan_y", 0.0) or 0.0)
-        rotation = float(placement_data.get("rotation", 0.0) or 0.0) % 360.0
+        self._photo_sources[slot_index] = pixmap
+        self._slot_placements[slot_index] = {
+            "photo_path": str(image_path),
+            "zoom": max(1.0, min(MAX_ZOOM, float(placement_data.get("zoom", 1.0) or 1.0))),
+            "pan_x": float(placement_data.get("pan_x", 0.0) or 0.0),
+            "pan_y": float(placement_data.get("pan_y", 0.0) or 0.0),
+            "rotation": float(placement_data.get("rotation", 0.0) or 0.0) % 360.0,
+        }
+        self._render_slot_photo(slot_index)
 
-        # Render a slot-sized preview that reflects zoom/pan/rotation.
-        base = pixmap
+    def _pan_limits(self, slot_index: int) -> tuple[float, float]:
+        """Half-range of pan offsets for the current slot size and zoom."""
+        rect = self._slots[slot_index].rect()
+        placement = self._slot_placements.get(slot_index) or {}
+        zoom = max(1.0, min(MAX_ZOOM, float(placement.get("zoom", 1.0) or 1.0)))
+        return rect.width() * (zoom - 1.0) / 2.0, rect.height() * (zoom - 1.0) / 2.0
+
+    def _render_slot_photo(self, slot_index: int) -> None:
+        source = self._photo_sources.get(slot_index)
+        placement = self._slot_placements.get(slot_index)
+        if source is None or placement is None or not 0 <= slot_index < len(self._slots):
+            return
+        rect = self._slots[slot_index].rect()
+        zoom = max(1.0, min(MAX_ZOOM, float(placement.get("zoom", 1.0) or 1.0)))
+        pan_x = float(placement.get("pan_x", 0.0) or 0.0)
+        pan_y = float(placement.get("pan_y", 0.0) or 0.0)
+        rotation = float(placement.get("rotation", 0.0) or 0.0) % 360.0
+
+        base = source
         if rotation:
             base = base.transformed(
                 QTransform().rotate(rotation),
                 Qt.TransformationMode.SmoothTransformation,
             )
-        # Fit to zoomed size, center-crop to it, then crop the slot by pan.
+        # Fit to zoomed size, center-crop to it, then offset by pan from the center.
         slot_w = max(1, int(round(rect.width())))
         slot_h = max(1, int(round(rect.height())))
         target_w = max(slot_w, int(round(slot_w * zoom)))
@@ -581,27 +608,25 @@ class CanvasView(QGraphicsView):
         fitted = fitted.copy(crop_x, crop_y, target_w, target_h)
         max_x = target_w - slot_w
         max_y = target_h - slot_h
-        left = int(round(max(0.0, min(float(max_x), pan_x))))
-        top = int(round(max(0.0, min(float(max_y), pan_y))))
+        # Same semantics as the exporter: pan is an offset from the centered crop.
+        left = int(round(max(0.0, min(float(max_x), max_x / 2.0 + pan_x))))
+        top = int(round(max(0.0, min(float(max_y), max_y / 2.0 + pan_y))))
         cropped = fitted.copy(left, top, slot_w, slot_h)
 
+        old = self._photo_items.get(slot_index)
+        if old is not None:
+            self._scene.removeItem(old)
         item = QGraphicsPixmapItem(cropped)
         item.setPos(rect.x(), rect.y())
         item.setZValue(-1)
         self._scene.addItem(item)
         self._photo_items[slot_index] = item
-        self._slot_placements[slot_index] = {
-            "photo_path": str(image_path),
-            "zoom": zoom,
-            "pan_x": pan_x,
-            "pan_y": pan_y,
-            "rotation": rotation,
-        }
 
     def clear_slot_photo(self, slot_index: int) -> None:
         old = self._photo_items.pop(slot_index, None)
         if old is not None:
             self._scene.removeItem(old)
+        self._photo_sources.pop(slot_index, None)
         self._slot_placements.pop(slot_index, None)
 
     def placement_for_slot(self, slot_index: int) -> dict:
@@ -657,6 +682,18 @@ class CanvasView(QGraphicsView):
         if isinstance(item, SlotRectItem):
             self.select_slot(item.slot_index)
             self.slot_selected.emit(item.slot_index)
+            # Drag a placed photo to adjust its pan (undoable in MainWindow).
+            if event.button() == Qt.MouseButton.LeftButton and item.slot_index in self._slot_placements:
+                self._pan_drag_slot = item.slot_index
+                self._pan_drag_start = self.mapToScene(event.position().toPoint())
+                placement = self._slot_placements[item.slot_index]
+                self._pan_drag_origin = (
+                    float(placement.get("pan_x", 0.0) or 0.0),
+                    float(placement.get("pan_y", 0.0) or 0.0),
+                )
+                self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+                event.accept()
+                return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
@@ -675,6 +712,18 @@ class CanvasView(QGraphicsView):
             self.viewport().setCursor(_HANDLE_CURSORS.get(handle or "", Qt.CursorShape.ArrowCursor))
             event.accept()
             return
+
+        if self._pan_drag_slot >= 0:
+            scene_pos = self.mapToScene(event.position().toPoint())
+            delta = scene_pos - self._pan_drag_start
+            limit_x, limit_y = self._pan_limits(self._pan_drag_slot)
+            placement = dict(self._slot_placements.get(self._pan_drag_slot) or {})
+            placement["pan_x"] = max(-limit_x, min(limit_x, self._pan_drag_origin[0] + delta.x()))
+            placement["pan_y"] = max(-limit_y, min(limit_y, self._pan_drag_origin[1] + delta.y()))
+            self._slot_placements[self._pan_drag_slot] = placement
+            self._render_slot_photo(self._pan_drag_slot)
+            event.accept()
+            return
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
@@ -683,6 +732,20 @@ class CanvasView(QGraphicsView):
                 self._push_undo(self._drag_snapshot)
                 self._emit_slots_changed()
             self._drag_handle = None
+            event.accept()
+            return
+
+        if self._pan_drag_slot >= 0:
+            slot_index = self._pan_drag_slot
+            self._pan_drag_slot = -1
+            self.viewport().setCursor(Qt.CursorShape.ArrowCursor)
+            placement = self._slot_placements.get(slot_index) or {}
+            current = (
+                float(placement.get("pan_x", 0.0) or 0.0),
+                float(placement.get("pan_y", 0.0) or 0.0),
+            )
+            if current != self._pan_drag_origin:
+                self.photo_panned.emit(slot_index, current[0], current[1])
             event.accept()
             return
         super().mouseReleaseEvent(event)

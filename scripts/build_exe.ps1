@@ -85,6 +85,22 @@ try {
         return
     }
 
+    if ($Clean) {
+        # --clean only clears the PyInstaller cache; also drop old output so a
+        # stale, locked exe fails with a readable message instead of WinError 5.
+        foreach ($folder in @("build\Album12x36Studio", "dist\Album12x36Studio")) {
+            if (Test-Path $folder) {
+                try {
+                    Remove-Item $folder -Recurse -Force -ErrorAction Stop
+                    Write-Host "Removed $folder"
+                }
+                catch {
+                    throw "Could not remove '$folder' (close Album12x36Studio.exe first): $($_.Exception.Message)"
+                }
+            }
+        }
+    }
+
     & $Python @pyInstallerArgs
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller failed with exit code $LASTEXITCODE"

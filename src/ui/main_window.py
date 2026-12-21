@@ -60,7 +60,7 @@ from src.core.slot_overrides import (
     load_slot_override,
     validate_slots,
 )
-from src.core.template_loader import scan_templates
+from src.core.template_loader import scan_templates, template_preview
 from src.ui.canvas_view import CanvasView
 from src.ui.theme import apply_theme
 from src.ui.undo_commands import (
@@ -273,6 +273,7 @@ class MainWindow(QMainWindow):
         self.canvas.photo_dropped.connect(self._on_photo_dropped)
         self.canvas.slot_context_action.connect(self._on_slot_context_action)
         self.canvas.slots_changed.connect(self._on_canvas_slots_changed)
+        self.canvas.photo_panned.connect(self._on_photo_panned)
 
         view_row = QHBoxLayout()
         view_row.setSpacing(6)
@@ -413,14 +414,14 @@ class MainWindow(QMainWindow):
 
         insp.addWidget(QLabel("Pan X"), 2, 0)
         self.pan_x_spin = QSpinBox()
-        self.pan_x_spin.setRange(0, 10000)
+        self.pan_x_spin.setRange(-10000, 10000)
         self.pan_x_spin.setSingleStep(10)
         self.pan_x_spin.valueChanged.connect(self._apply_inspector_changes)
         insp.addWidget(self.pan_x_spin, 2, 1)
 
         insp.addWidget(QLabel("Pan Y"), 2, 2)
         self.pan_y_spin = QSpinBox()
-        self.pan_y_spin.setRange(0, 10000)
+        self.pan_y_spin.setRange(-10000, 10000)
         self.pan_y_spin.setSingleStep(10)
         self.pan_y_spin.valueChanged.connect(self._apply_inspector_changes)
         insp.addWidget(self.pan_y_spin, 2, 3)
@@ -853,7 +854,13 @@ class MainWindow(QMainWindow):
         for index, spread in enumerate(spreads, start=1):
             template_path = str((spread or {}).get("template_path") or "")
             name = Path(template_path).name if template_path else "Empty"
-            icon = QIcon(template_path) if template_path and Path(template_path).exists() else QIcon()
+            icon = QIcon()
+            if template_path and Path(template_path).exists():
+                try:
+                    # QIcon cannot load PSD; template_preview supplies a composited PNG.
+                    icon = QIcon(template_preview(template_path))
+                except Exception:
+                    icon = QIcon()
             item = QListWidgetItem(icon, f"Sheet {index}\n{name}")
             item.setToolTip(template_path or "No template")
             self.spread_strip.addItem(item)
@@ -1008,6 +1015,21 @@ class MainWindow(QMainWindow):
         self.canvas.select_slot(slot_index)
         self._assign_photo_to_slot(slot_index, photo_path, keep_existing_adjustments=False)
 
+    def _on_photo_panned(self, slot_index: int, pan_x: float, pan_y: float) -> None:
+        current = self._placement_for_slot(slot_index)
+        if current is None:
+            return
+        updated = dict(current)
+        updated["pan_x"] = float(pan_x)
+        updated["pan_y"] = float(pan_y)
+        if updated == current:
+            return
+        self._apply_placement_state(self.current_spread, slot_index, updated)
+        self.undo_stack.push(
+            PlacementCommand(self, self.current_spread, slot_index, current, updated, "Pan photo")
+        )
+        self.statusBar().showMessage(f"Pan adjusted for slot {slot_index + 1}", 1500)
+
     def _on_photo_selected(self, item: QListWidgetItem) -> None:
         data = item.data(Qt.ItemDataRole.UserRole) or {}
         photo_path = str(data.get("path") or "")
@@ -1112,6 +1134,8 @@ class MainWindow(QMainWindow):
         self.undo_stack.push(SlotLayoutCommand(self, self.current_spread, before, after))
         # The global stack is authoritative; drop the canvas-local history.
         self.canvas.clear_slot_edit_history()
+        # Photos follow the edited frames immediately instead of staying stale.
+        self._restore_canvas_placements()
         self.statusBar().showMessage(
             f"Slot layout changed ({len(after)} slots) - click Save Slot Layout to keep it", 4000
         )
@@ -1617,12 +1641,17 @@ class MainWindow(QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, "Save Project", start, "Album Project (*.json)")
         if not path:
             return
+        previous_path = self.project.get("project_path")
+        self.project["project_path"] = path
         try:
             save_project(self.project, path)
         except Exception as exc:
+            if previous_path:
+                self.project["project_path"] = previous_path
+            else:
+                self.project.pop("project_path", None)
             QMessageBox.critical(self, "Save Project Failed", str(exc))
             return
-        self.project["project_path"] = path
         self._mark_project_clean()
         # A saved project no longer needs a recovery prompt.
         clear_recovery_files()
@@ -1843,6 +1872,9 @@ class MainWindow(QMainWindow):
 
         slot_counts = [int((s.get("auto_build") or {}).get("slot_count", 0)) for s in spreads]
         short_sheets = sum(1 for s in spreads if (s.get("auto_build") or {}).get("slot_shortfall"))
+        empty_sheets = [
+            index for index, spread in enumerate(spreads, start=1) if not (spread.get("placements") or [])
+        ]
         planned = plan_sheet_count(len(self.photos))
         message = (
             f"Auto-built {len(spreads)} sheets for {len(self.photos)} photos "
@@ -1850,6 +1882,8 @@ class MainWindow(QMainWindow):
         )
         if short_sheets:
             message += f" - {short_sheets} sheet(s) had fewer slots than expected; extra sheets were added"
+        if empty_sheets:
+            message += f" - WARNING: {len(empty_sheets)} empty sheet(s): {empty_sheets[:10]}"
         warnings = sorted(
             {
                 str((s.get("auto_build") or {}).get("unsupported_template_warning") or "")

@@ -777,6 +777,36 @@ def check_unplaced_photos_copy():
         ) == []
 
 
+def check_all_mode_fills_jpg_png():
+    slots = [[i * 1350, 0, 1350, 900] for i in range(8)]
+
+    def detector(path):
+        return [] if path.endswith(".png") else slots
+
+    photos = [
+        {"id": f"p{i}", "path": f"/tmp/p{i}.jpg", "width": 6000, "height": 4000}
+        for i in range(24)
+    ]
+    templates = [
+        {"path": "/tmp/main.psd"},
+        {"path": "/tmp/layout.jpg"},
+        {"path": "/tmp/flat.png"},
+    ]
+    spreads = auto_album.build_album_spreads(
+        templates,
+        photos,
+        slot_detector_fn=detector,
+        spread_count=0,
+        template_mode=auto_album.TEMPLATE_MODE_ALL,
+    )
+    suffixes = {Path(s["template_path"]).suffix for s in spreads}
+    assert {".psd", ".jpg", ".png"} <= suffixes, [s["template_path"] for s in spreads]
+    assert all(s["placements"] for s in spreads), [len(s["placements"]) for s in spreads]
+    # The slotless PNG sheet is filled with the fallback 2x2 frame grid.
+    png_spread = next(s for s in spreads if s["template_path"].endswith(".png"))
+    assert len(png_spread["placements"]) == 4, png_spread["placements"]
+
+
 def check_exporter():
     assert (exporter.SHEET_WIDTH_PX, exporter.SHEET_HEIGHT_PX) == (10800, 3600)
     assert callable(exporter.render_12x36_sheet)
@@ -1005,6 +1035,7 @@ if __name__ == "__main__":
     check("auto_album batch selection", check_auto_album_batch_selection)
     check("auto_album PSD-first", check_auto_album_psd_first)
     check("auto_album template rotation", check_template_rotation)
+    check("all mode fills JPG/PNG", check_all_mode_fills_jpg_png)
     check("auto_album template modes", check_template_modes)
     check("unplaced photos copy", check_unplaced_photos_copy)
     print("ALL_CORE_SMOKE_TESTS_PASSED")

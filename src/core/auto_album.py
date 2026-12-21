@@ -247,8 +247,9 @@ def _fit_score(
 ) -> float:
     """Slot-count closeness + P/L count match + aspect-ratio fit for one template."""
     if not profile["slot_count"]:
-        # Unknown layout: only use it when nothing better exists.
-        return float(len(window_photos))
+        # Unknown layout: the 2x2 fallback frame grid still holds four photos, so
+        # prefer it when the batch is close to four - but never over a real match.
+        return float(abs(4 - len(window_photos))) + 1.0
     count_penalty = abs(profile["slot_count"] - len(window_photos))
     orientation_penalty = abs(profile["portrait"] - window_portrait) + abs(
         profile["landscape"] - window_landscape
@@ -476,8 +477,18 @@ def build_album_spreads(
     else:
         expected = _typical_slot_count(detected_counts)
 
-    # Conservative fallback when detection fails entirely.
-    fallback = [[0, 0, 10800, 3600]] if not normalized_photos else [[0, 0, 5400, 3600], [5400, 0, 5400, 3600]]
+    # Conservative fallback when detection fails entirely: a 2x2 frame grid keeps
+    # JPG/PNG sheets populated instead of blank.
+    fallback = (
+        [[0, 0, 10800, 3600]]
+        if not normalized_photos
+        else [
+            [0, 0, 5400, 1800],
+            [5400, 0, 5400, 1800],
+            [0, 1800, 5400, 1800],
+            [5400, 1800, 5400, 1800],
+        ]
+    )
 
     queue: list[int] = list(range(len(normalized_photos)))  # folder order preserved
     photo_use_counts: dict[int, int] = {index: 0 for index in range(len(normalized_photos))}
@@ -606,6 +617,16 @@ def build_album_spreads(
             "template_mode": template_mode,
             "unsupported_template_warning": template_warning,
         }
+
+    empty_sheets = [
+        sheet_index for sheet_index, spread in enumerate(spreads, start=1) if not spread["placements"]
+    ]
+    if empty_sheets:
+        logger.warning(
+            "%d sheet(s) have no photo placements: %s",
+            len(empty_sheets),
+            empty_sheets[:12],
+        )
 
     for sheet_index, spread in enumerate(spreads, start=1):
         meta = spread["auto_build"]

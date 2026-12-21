@@ -14,10 +14,13 @@ Placement = dict[str, Any]
 ORIENTATION_TOLERANCE = 1.05
 # Penalty used when a photo or slot has no usable dimensions.
 UNKNOWN_RATIO_PENALTY = 0.35
-# Reuse penalties: PSD layouts repeat freely while they remain the best fit;
-# JPG/PNG templates keep a strong variety preference for when PSDs run out.
+# Reuse penalties: PSD layouts repeat while they remain the best fit; a sliding
+# window then forces diversity across consecutive sheets.
 REUSE_PENALTY_PSD = 0.0
 REUSE_PENALTY_OTHER = 3.0
+# Consecutive sheets considered for template diversity.
+RECENT_TEMPLATE_WINDOW = 3
+RECENT_TEMPLATE_PENALTY = 6.0
 # Default photo window used to choose a template for the next sheet.
 DEFAULT_TARGET_SLOTS = 8
 # Template pool policies for Auto-Build.
@@ -305,6 +308,7 @@ def _select_template(
     window_photos: list[dict[str, Any]],
     use_counts: dict[str, int],
     template_mode: str = TEMPLATE_MODE_PSD_ONLY,
+    recent_templates: list[str] | None = None,
 ) -> int:
     """Pick the template that best fits the next photo window (or -1 if none).
 
@@ -330,6 +334,9 @@ def _select_template(
         reuse_penalty = REUSE_PENALTY_PSD if _is_psd(template) else REUSE_PENALTY_OTHER
         if use_counts.get(template["path"], 0):
             total += reuse_penalty
+        # Sliding-window diversity: one layout must not dominate consecutive sheets.
+        if recent_templates and template["path"] in recent_templates:
+            total += RECENT_TEMPLATE_PENALTY
         return total, index
 
     return min(pool, key=score)
@@ -477,6 +484,7 @@ def build_album_spreads(
     template_use_counts: dict[str, int] = {path: 0 for path in boxes_by_path}
     spreads: list[Spread] = []
     spread_used_sets: list[set[int]] = []
+    recent_templates: list[str] = []
 
     # Phase A: consume the photo queue in order, choosing the best template per window.
     max_spreads = max(spread_count, 0) + len(normalized_photos) + len(normalized_templates)
@@ -488,6 +496,7 @@ def build_album_spreads(
             [normalized_photos[i] for i in window],
             template_use_counts,
             template_mode,
+            recent_templates,
         )
         if chosen < 0:
             break
@@ -541,11 +550,14 @@ def build_album_spreads(
         template_use_counts[template["path"]] = template_use_counts.get(template["path"], 0) + 1
         spreads.append({"template_path": template["path"], "placements": placements})
         spread_used_sets.append(spread_used)
+        recent_templates.append(template["path"])
+        if len(recent_templates) > RECENT_TEMPLATE_WINDOW:
+            recent_templates.pop(0)
 
     # Honor an explicit minimum sheet count without dropping any photo.
     while len(spreads) < spread_count:
         chosen = _select_template(
-            normalized_templates, profiles, [], template_use_counts, template_mode
+            normalized_templates, profiles, [], template_use_counts, template_mode, recent_templates
         )
         if chosen < 0:
             break

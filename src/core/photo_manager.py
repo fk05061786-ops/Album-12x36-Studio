@@ -183,4 +183,41 @@ def scan_photos(
     return photos
 
 
-__all__ = ["scan_photos", "open_photo", "SUPPORTED_EXTENSIONS"]
+def copy_unplaced_photos(
+    photo_paths: list[str | Path],
+    used_paths: list[str | Path] | set[str],
+    dest_folder: str | Path,
+) -> list[Path]:
+    """Copy unused client photos into ``dest_folder`` (originals are never moved).
+
+    Returns the destination paths. Existing files are never overwritten: a
+    numbered suffix is used when a different file already has that name.
+    """
+    import shutil
+
+    destination = Path(dest_folder)
+    used = {_path_key(Path(path)) for path in used_paths or []}
+    copied: list[Path] = []
+    for raw in photo_paths or []:
+        source = Path(raw)
+        if not source.is_file() or _path_key(source) in used:
+            continue
+        destination.mkdir(parents=True, exist_ok=True)
+        target = destination / source.name
+        counter = 1
+        while target.exists():
+            try:
+                same_file = target.stat().st_size == source.stat().st_size
+            except OSError:
+                same_file = False
+            if same_file:
+                break  # already copied
+            target = destination / f"{source.stem}_{counter}{source.suffix}"
+            counter += 1
+        if not target.exists():
+            shutil.copy2(source, target)
+        copied.append(target)
+    return copied
+
+
+__all__ = ["scan_photos", "open_photo", "copy_unplaced_photos", "SUPPORTED_EXTENSIONS"]

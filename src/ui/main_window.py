@@ -46,7 +46,7 @@ from src.core.auto_album import (
     plan_sheet_count,
 )
 from src.core.exporter import export_project_sheets, render_12x36_sheet
-from src.core.photo_manager import scan_photos
+from src.core.photo_manager import copy_unplaced_photos, scan_photos
 from src.core.project_validator import format_validation_summary, validate_project
 from src.core.recovery import (
     clear_recovery_files,
@@ -186,6 +186,9 @@ class MainWindow(QMainWindow):
         self._action_validate = QAction("Validate Project", self)
         self._action_validate.triggered.connect(self.validate_project_action)
         self.menu_file.addAction(self._action_validate)
+        self._action_export_unplaced = QAction("Export Unplaced Photos...", self)
+        self._action_export_unplaced.triggered.connect(self.export_unplaced_photos)
+        self.menu_file.addAction(self._action_export_unplaced)
 
         self.menu_edit = self.menuBar().addMenu("Edit")
         self.menu_edit.addAction(self.undo_action)
@@ -811,6 +814,36 @@ class MainWindow(QMainWindow):
         finally:
             self.photo_list.setUpdatesEnabled(True)
 
+    def export_unplaced_photos(self) -> None:
+        """Copy photos that are not placed on any sheet into an 'Unplaced' folder."""
+        used = self._used_photo_paths()
+        unplaced = [
+            item for item in self.photos if str(Path(str(item.get("path") or ""))) not in used
+        ]
+        if not unplaced:
+            QMessageBox.information(
+                self, "Export Unplaced Photos", "Every loaded photo is already placed."
+            )
+            return
+        start = self.prefs.get("last_export_dir") or ""
+        folder = QFileDialog.getExistingDirectory(self, "Export Unplaced Photos", start)
+        if not folder:
+            return
+        destination = Path(folder) / "Unplaced"
+        try:
+            copied = copy_unplaced_photos(
+                [str(item.get("path") or "") for item in unplaced], used, destination
+            )
+        except Exception as exc:
+            QMessageBox.critical(self, "Export Unplaced Photos", str(exc))
+            return
+        self.prefs["last_export_dir"] = folder
+        save_preferences(self.prefs)
+        self.statusBar().showMessage(
+            f"Copied {len(copied)} unplaced photo(s) to {destination}", 6000
+        )
+        self._offer_open_folder(destination)
+
     # ---------- Spreads ----------
 
     def _refresh_spread_strip(self) -> None:
@@ -851,13 +884,22 @@ class MainWindow(QMainWindow):
 
     def _restore_canvas_placements(self) -> None:
         spread = self._ensure_spread()
+        changed = False
         for placement in spread.get("placements", []) or []:
             if not isinstance(placement, dict):
                 continue
             slot_index = int(placement.get("slot_index", -1))
             photo_path = str(placement.get("photo_path") or placement.get("path") or "")
             if slot_index >= 0 and photo_path and Path(photo_path).exists():
+                if 0 <= slot_index < self.canvas.slot_count():
+                    current_box = self._slot_box(slot_index)
+                    # Keep placement geometry in sync with the (possibly edited) slot.
+                    if list(placement.get("box") or []) != current_box:
+                        placement["box"] = current_box
+                        changed = True
                 self.canvas.set_photo_in_slot(slot_index, photo_path, placement)
+        if changed:
+            self._sync_spread_placements(list(spread.get("placements") or []))
 
     def add_sheet(self) -> None:
         index = len(self.project.get("spreads") or [])

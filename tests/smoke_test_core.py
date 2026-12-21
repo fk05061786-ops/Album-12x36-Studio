@@ -722,6 +722,61 @@ def check_project_slots():
     assert report["empty_slot_count"] == 2, report
 
 
+def check_template_rotation():
+    slots = [[i * 1350, 0, 1350, 900] for i in range(8)]
+    photos = [
+        {"id": f"p{i}", "path": f"/tmp/p{i}.jpg", "width": 6000, "height": 4000}
+        for i in range(24)
+    ]
+    templates = [{"path": f"/tmp/t{i}.psd"} for i in range(3)]
+    spreads = auto_album.build_album_spreads(
+        templates, photos, slot_detector_fn=lambda _p: slots, spread_count=0
+    )
+    paths = [s["template_path"] for s in spreads]
+    assert len(spreads) == 3, paths
+    assert len(set(paths)) == 3, paths  # every usable template used exactly once
+
+    # With a single usable template there is nothing to rotate to.
+    single = auto_album.build_album_spreads(
+        templates[:1], photos, slot_detector_fn=lambda _p: slots, spread_count=0
+    )
+    assert len({s["template_path"] for s in single}) == 1, single
+
+
+def check_unplaced_photos_copy():
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        source = root / "shoot"
+        source.mkdir()
+        names = ["a.jpg", "b.jpg", "c.jpg"]
+        for name in names:
+            (source / name).write_bytes(name.encode("utf-8"))
+        destination = root / "Unplaced"
+
+        copied = photo_manager.copy_unplaced_photos(
+            [str(source / name) for name in names],
+            [str(source / "a.jpg")],
+            destination,
+        )
+        assert [path.name for path in copied] == ["b.jpg", "c.jpg"], copied
+        assert sorted(p.name for p in destination.iterdir()) == ["b.jpg", "c.jpg"]
+        # Originals are untouched (copy, never move).
+        assert sorted(p.name for p in source.iterdir()) == names
+
+        # Existing files with different content get a unique name.
+        (destination / "b.jpg").write_bytes(b"different")
+        copied = photo_manager.copy_unplaced_photos(
+            [str(source / "b.jpg")], [], destination
+        )
+        assert copied and copied[0].name != "b.jpg", copied
+        assert (destination / "b.jpg").read_bytes() == b"different"
+
+        # Everything used -> nothing copied.
+        assert photo_manager.copy_unplaced_photos(
+            [str(source / "a.jpg")], [str(source / "a.jpg")], destination
+        ) == []
+
+
 def check_exporter():
     assert (exporter.SHEET_WIDTH_PX, exporter.SHEET_HEIGHT_PX) == (10800, 3600)
     assert callable(exporter.render_12x36_sheet)
@@ -862,7 +917,8 @@ def check_auto_album_psd_first():
     )
     assert spreads[0]["template_path"] == "/tmp/portrait.psd", spreads[0]["template_path"]
 
-    # PSD reuse: the well-fitting PSD repeats across sheets instead of switching.
+    # PSD diversity: with two usable PSDs the next sheet rotates instead of
+    # repeating the same layout forever.
     big_batch = [
         {"id": f"l{i}", "path": f"/tmp/l{i}.jpg", "width": 6000, "height": 4000} for i in range(16)
     ]
@@ -873,7 +929,7 @@ def check_auto_album_psd_first():
         spread_count=2,
         target_slots=8,
     )
-    assert [s["template_path"] for s in spreads] == ["/tmp/a.psd", "/tmp/a.psd"], [
+    assert [s["template_path"] for s in spreads] == ["/tmp/a.psd", "/tmp/b.psd"], [
         s["template_path"] for s in spreads
     ]
 
@@ -948,5 +1004,7 @@ if __name__ == "__main__":
     check("auto_album matching", check_auto_album_matching)
     check("auto_album batch selection", check_auto_album_batch_selection)
     check("auto_album PSD-first", check_auto_album_psd_first)
+    check("auto_album template rotation", check_template_rotation)
     check("auto_album template modes", check_template_modes)
+    check("unplaced photos copy", check_unplaced_photos_copy)
     print("ALL_CORE_SMOKE_TESTS_PASSED")

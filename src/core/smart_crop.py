@@ -221,8 +221,11 @@ def compute_smart_crop_pan(
 
     center_x = (union_x1 + union_x2) / 2.0 * scale - offset_x
     center_y = (union_y1 + union_y2) / 2.0 * scale - offset_y
-    pan_x = _clamp(max_x / 2.0 + (center_x - zoom_w / 2.0), 0, max_x)
-    pan_y = _clamp(max_y / 2.0 + (center_y - zoom_h / 2.0), 0, max_y)
+    # Pan is a signed offset from the centred crop: the exporter and the canvas
+    # both add max/2 before clamping, so return the offset, not the absolute
+    # crop coordinate, clamped to the half-range on each axis.
+    pan_x = _clamp(center_x - zoom_w / 2.0, -(max_x / 2.0), max_x / 2.0)
+    pan_y = _clamp(center_y - zoom_h / 2.0, -(max_y / 2.0), max_y / 2.0)
     return (int(round(pan_x)), int(round(pan_y)))
 
 

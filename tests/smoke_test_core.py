@@ -63,6 +63,10 @@ def check_slot_detector():
             assert 0 <= x <= slot_detector.SHEET_WIDTH_PX - w
             assert 0 <= y <= slot_detector.SHEET_HEIGHT_PX - h
     assert slot_detector.detect_slots("/no/such.png", expected_count=4) == slot_detector.preset_grid(4)
+    # Extreme strips (text banners, ribbons) are rejected as photo fields.
+    assert slot_detector._plausible_slot_box([0, 0, 3000, 400], 10800, 3600, 0.35) is False
+    assert slot_detector._plausible_slot_box([0, 0, 400, 3000], 10800, 3600, 0.35) is False
+    assert slot_detector._plausible_slot_box([0, 0, 2000, 1000], 10800, 3600, 0.35) is True
 
 
 def check_slot_overrides():
@@ -212,6 +216,34 @@ def check_psd_compositor():
         assert plan["background_image"] is None
         assert any("flatten" in w.lower() or "no layers" in w.lower() for w in plan["warnings"]), plan
 
+    # Group containers stay visible while a kept child inside them is composited:
+    # hiding the group would hide the child too.
+    class _FakeLayer:
+        def __init__(self, name, group=False):
+            self.name, self._group, self.visible = name, group, True
+
+        def is_group(self):
+            return self._group
+
+    class _FakePSD:
+        def __init__(self, layers):
+            self._layers, self.snapshot = layers, []
+
+        def descendants(self):
+            return list(self._layers)
+
+        def composite(self, force=False):
+            self.snapshot = [(layer.name, layer.visible) for layer in self._layers]
+            return None
+
+    group = _FakeLayer("Group", group=True)
+    child = _FakeLayer("Photo")
+    caption = _FakeLayer("Caption")
+    fake = _FakePSD([group, child, caption])
+    psd_compositor._composite_subset(fake, {1})
+    assert dict(fake.snapshot) == {"Group": True, "Photo": True, "Caption": False}, fake.snapshot
+    assert all(layer.visible for layer in fake._layers), "visibility must be restored"
+
 
 def _color_close(pixel, expected, tolerance=25):
     return all(abs(int(a) - int(b)) <= tolerance for a, b in zip(pixel[:3], expected))
@@ -263,6 +295,34 @@ def check_exporter_layer_order():
         assert _color_close(covered, (20, 20, 220)), covered
         assert _color_close(photo_px, (20, 200, 20)), photo_px
         assert _color_close(outside, (220, 20, 20)), outside
+
+
+def check_foreground_fill_clearing():
+    from PIL import Image, ImageDraw
+
+    # A flat opaque fill covering the box is erased; the frame drawn over it stays.
+    overlay = Image.new("RGBA", (400, 200), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    draw.rectangle([50, 50, 149, 149], fill=(0, 0, 0, 255))
+    draw.rectangle([50, 50, 149, 149], outline=(200, 20, 20, 255), width=3)
+    cleared = exporter._clear_flat_fills(overlay, [[50, 50, 100, 100]], Image)
+    assert cleared.getpixel((100, 100))[3] == 0, cleared.getpixel((100, 100))
+    assert cleared.getpixel((51, 100))[:3] == (200, 20, 20), cleared.getpixel((51, 100))
+    assert cleared.getpixel((51, 100))[3] == 255, cleared.getpixel((51, 100))
+
+    # Multi-colour (photographic) foreground content is never erased.
+    photo = Image.new("RGBA", (400, 200), (0, 0, 0, 0))
+    photo_draw = ImageDraw.Draw(photo)
+    for i in range(0, 100, 4):
+        photo_draw.rectangle([50 + i, 50, 53 + i, 149], fill=(i * 2, 255 - i * 2, i, 255))
+    kept = exporter._clear_flat_fills(photo, [[50, 50, 100, 100]], Image)
+    assert kept.getpixel((100, 100))[3] == 255, kept.getpixel((100, 100))
+
+    # A fill that only partly covers the box leaves the foreground untouched.
+    partial = Image.new("RGBA", (400, 200), (0, 0, 0, 0))
+    ImageDraw.Draw(partial).rectangle([50, 50, 99, 149], fill=(0, 0, 0, 255))
+    kept = exporter._clear_flat_fills(partial, [[50, 50, 100, 100]], Image)
+    assert kept.getpixel((75, 100))[3] == 255, kept.getpixel((75, 100))
 
 
 def check_recovery():
@@ -1005,12 +1065,25 @@ def check_auto_album_psd_first():
 def check_smart_crop():
     assert smart_crop.detect_faces("/no/such.jpg") == []
     assert smart_crop.compute_smart_crop_pan((4000, 3000), (2000, 1500), [], 1.05) == (0, 0)
+    # Pan is an offset from the centred crop, so a centred face needs no pan.
+    assert smart_crop.compute_smart_crop_pan(
+        (4000, 3000), (2000, 1500), [[1700, 1100, 600, 800]], 1.2
+    ) == (0, 0)
     assert smart_crop.compute_smart_crop_pan(
         (4000, 3000), (2000, 1500), [[3200, 1000, 600, 800]], 1.2
-    ) == (400, 90)
+    ) == (200, -60)
     assert smart_crop.compute_smart_crop_pan(
         (4000, 4000), (1000, 2000), [[3000, 1800, 500, 500]], 1.5
-    ) == (500, 538)
+    ) == (250, 38)
+    # Offsets never exceed the half-range the exporter/canvas clamp against.
+    for photo_size, slot_size, face, zoom in (
+        ((4000, 3000), (2000, 1500), [3200, 1000, 600, 800], 1.2),
+        ((4000, 4000), (1000, 2000), [3000, 1800, 500, 500], 1.5),
+        ((6000, 4000), (2700, 1800), [4000, 1200, 800, 800], 1.05),
+    ):
+        pan_x, pan_y = smart_crop.compute_smart_crop_pan(photo_size, slot_size, [face], zoom=zoom)
+        assert abs(pan_x) <= slot_size[0] * (zoom - 1.0) / 2.0 + 1, (pan_x, zoom)
+        assert abs(pan_y) <= slot_size[1] * (zoom - 1.0) / 2.0 + 1, (pan_y, zoom)
 
 
 if __name__ == "__main__":
@@ -1025,6 +1098,7 @@ if __name__ == "__main__":
     check("psd_compositor", check_psd_compositor)
     check("recovery", check_recovery)
     check("exporter layer order", check_exporter_layer_order)
+    check("foreground fill clearing", check_foreground_fill_clearing)
     check("color_management", check_color_management)
     check("project_validator", check_project_validator)
     check("export formats", check_export_formats)

@@ -226,8 +226,10 @@ def _plausible_slot_box(
         return False
     if box_width < width * 0.02 or box_height < height * 0.02:
         return False
-    # Extreme strips are text bars or frame edges, not photo fields.
-    if not 0.12 <= box_width / float(box_height) <= 8.0:
+    # Extreme strips are text bars, ribbons or frame edges, not photo fields.
+    # 5:1 still allows a 10x2 inch panorama in a 12x36 spread; beyond that the
+    # region is a banner (verified against real album templates).
+    if not 0.2 <= box_width / float(box_height) <= 5.0:
         return False
     # Full-width/full-height strips are background or edge bars, not slots.
     if box_width >= width * 0.95 or box_height >= height * 0.95:

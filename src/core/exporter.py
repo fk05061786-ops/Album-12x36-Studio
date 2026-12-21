@@ -13,6 +13,12 @@ SHEET_WIDTH_PX = 10800   # 36 inches * 300 DPI
 SHEET_HEIGHT_PX = 3600   # 12 inches * 300 DPI
 SHEET_DPI = 300
 MAX_ZOOM = 4.0
+# Foreground cleanup: a flat opaque fill covering a whole photo box is an empty
+# placeholder kept above the layer split, so it must not hide the photo.
+FILL_OPAQUE_MIN = 0.9
+FILL_DOMINANT_MIN = 0.85
+FILL_COLOR_TOLERANCE = 12
+FILL_MAX_COLORS = 256
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +98,57 @@ def _fit_placement(img, box, zoom: float, pan_x: float, pan_y: float, rotation: 
 def _paste_overlay(canvas, image, Image) -> None:
     overlay = image.convert("RGBA").resize((canvas.width, canvas.height), Image.Resampling.LANCZOS)
     canvas.paste(overlay, (0, 0), mask=overlay)
+
+
+def _clear_flat_fills(overlay, boxes, Image):
+    """Erase flat opaque foreground fills that fully cover a photo box.
+
+    Some PSDs keep the empty photo placeholder above the layer-split point, so
+    the foreground overlay would paint the placeholder colour over the client
+    photo. When a box is fully covered by one opaque flat colour, only that
+    colour is erased: frames, text and ornaments drawn on top stay visible.
+    """
+    from PIL import ImageChops
+
+    if overlay is None:
+        return None
+    if overlay.mode != "RGBA":
+        overlay = overlay.convert("RGBA")
+    rgb = overlay.convert("RGB")
+    alpha = overlay.getchannel("A")
+    for raw_box in boxes or []:
+        if not raw_box or len(raw_box) != 4:
+            continue
+        try:
+            x, y, w, h = (int(round(float(v))) for v in raw_box)
+        except (TypeError, ValueError):
+            continue
+        left, top = max(0, x), max(0, y)
+        right, bottom = min(overlay.width, x + w), min(overlay.height, y + h)
+        if right - left < 2 or bottom - top < 2:
+            continue
+        box = (left, top, right, bottom)
+        region_alpha = alpha.crop(box)
+        total = region_alpha.width * region_alpha.height
+        if sum(region_alpha.histogram()[250:]) / total < FILL_OPAQUE_MIN:
+            continue
+        region = rgb.crop(box)
+        # Many colours mean real artwork, not a flat placeholder fill.
+        colors = region.getcolors(maxcolors=FILL_MAX_COLORS)
+        if not colors:
+            continue
+        count, color = max(colors)
+        if count / total < FILL_DOMINANT_MIN:
+            continue
+        opaque = region_alpha.point(lambda v: 255 if v >= 250 else 0)
+        same_color = (
+            ImageChops.difference(region, Image.new("RGB", region.size, color))
+            .convert("L")
+            .point(lambda v: 255 if v <= FILL_COLOR_TOLERANCE else 0)
+        )
+        alpha.paste(0, box, ImageChops.multiply(opaque, same_color))
+    overlay.putalpha(alpha)
+    return overlay
 
 
 def _apply_template(canvas, template_path: str | Path, Image) -> Any | None:
@@ -327,6 +384,13 @@ def _render_spread(spread: dict, Image, ImageOps):
             if fitted is not None:
                 photo, (px, py), _ = fitted
                 canvas.paste(photo, (px, py))
+    if foreground is not None:
+        # Empty placeholder fills kept above the split must not hide photos.
+        foreground = _clear_flat_fills(
+            foreground,
+            [item.get("box") for item in placements if isinstance(item, dict)],
+            Image,
+        )
     if foreground is not None:
         # Frames, borders, text and ornaments sit above the client photos.
         canvas.paste(foreground, (0, 0), mask=foreground)

@@ -170,6 +170,8 @@ class SlotOverrideCommand(WindowCommand):
         before_placements: list[dict],
         after_placements: list[dict],
         text: str,
+        before_slots: list[list[int]] | None = None,
+        after_slots: list[list[int]] | None = None,
     ):
         super().__init__(window, text)
         self._template_path = str(template_path)
@@ -177,9 +179,16 @@ class SlotOverrideCommand(WindowCommand):
         self._after_override = _copy(after_override)
         self._before_placements = _copy(before_placements) or []
         self._after_placements = _copy(after_placements) or []
+        self._before_slots = _copy(before_slots)
+        self._after_slots = _copy(after_slots)
         self._spread_index = int(window.current_spread)
 
-    def _apply(self, override: list[list[int]] | None, placements: list[dict]) -> None:
+    def _apply(
+        self,
+        override: list[list[int]] | None,
+        placements: list[dict],
+        slots: list[list[int]] | None,
+    ) -> None:
         from src.core.slot_overrides import delete_slot_override, save_slot_override
 
         if override is None:
@@ -189,13 +198,17 @@ class SlotOverrideCommand(WindowCommand):
         spreads = self._window.project.get("spreads") or []
         if 0 <= self._spread_index < len(spreads):
             spreads[self._spread_index]["placements"] = _copy(placements) or []
+            if slots is not None:
+                from src.utils.project_io import set_spread_slots
+
+                set_spread_slots(spreads[self._spread_index], slots)
         self._refresh(self._spread_index)
 
     def redo(self) -> None:
-        self._apply(self._after_override, self._after_placements)
+        self._apply(self._after_override, self._after_placements, self._after_slots)
 
     def undo(self) -> None:
-        self._apply(self._before_override, self._before_placements)
+        self._apply(self._before_override, self._before_placements, self._before_slots)
 
 
 class InsertSheetCommand(WindowCommand):

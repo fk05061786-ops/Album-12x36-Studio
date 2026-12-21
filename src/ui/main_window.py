@@ -75,8 +75,10 @@ from src.ui.undo_commands import (
 from src.utils.preferences import load_preferences, save_preferences
 from src.utils.project_io import (
     create_new_project,
+    get_spread_slots,
     load_project,
     save_project,
+    set_spread_slots,
     validate_missing_paths,
 )
 
@@ -101,6 +103,7 @@ class MainWindow(QMainWindow):
         self.current_spread = 0
         self.selected_slot = -1
         self._photo_folder = ""
+        self._photo_icon_cache: dict[str, QIcon] = {}
         self._slot_baseline: list[list[int]] = []
         self._last_slot_boxes: list[list[int]] | None = None
         self._force_dirty = False
@@ -205,6 +208,10 @@ class MainWindow(QMainWindow):
         self.action_guides.setChecked(False)
         self.action_guides.triggered.connect(self._toggle_guides)
         self.menu_view.addAction(self.action_guides)
+        self.action_print_guides = QAction('Show Bleed (0.25") + Safe Zone (0.5")', self, checkable=True)
+        self.action_print_guides.setChecked(False)
+        self.action_print_guides.triggered.connect(self._toggle_print_guides)
+        self.menu_view.addAction(self.action_print_guides)
 
         # Extra shortcuts.
         self._action_clear_slot = QAction("Clear Slot", self)
@@ -277,6 +284,10 @@ class MainWindow(QMainWindow):
         self.guides_check = QCheckBox("Guides")
         self.guides_check.toggled.connect(self._set_guides)
         view_row.addWidget(self.guides_check)
+        self.print_guides_check = QCheckBox("Bleed/Safe")
+        self.print_guides_check.setToolTip('0.25" bleed and 0.5" safe zone')
+        self.print_guides_check.toggled.connect(self._set_print_guides)
+        view_row.addWidget(self.print_guides_check)
         view_row.addStretch(1)
         view_row.addWidget(QLabel("JPG Quality"))
         self.quality_spin = QSpinBox()
@@ -507,6 +518,15 @@ class MainWindow(QMainWindow):
         self.action_guides.blockSignals(False)
         self.canvas.set_guides_visible(checked)
 
+    def _toggle_print_guides(self, checked: bool) -> None:
+        self.print_guides_check.setChecked(checked)
+
+    def _set_print_guides(self, checked: bool) -> None:
+        self.action_print_guides.blockSignals(True)
+        self.action_print_guides.setChecked(checked)
+        self.action_print_guides.blockSignals(False)
+        self.canvas.set_print_guides_visible(checked)
+
     def _on_quality_changed(self, value: int) -> None:
         self.prefs["jpg_quality"] = int(value)
         save_preferences(self.prefs)
@@ -622,6 +642,7 @@ class MainWindow(QMainWindow):
         slots = detect_slots(path, fallback=False)
         self.canvas.set_slots(slots)
         self._last_slot_boxes = self.canvas.slot_boxes()
+        set_spread_slots(self._ensure_spread(), slots)
         # keep existing placements where possible (same slot count); trim extras
         spread = self._ensure_spread()
         placements = [p for p in (spread.get("placements") or []) if isinstance(p, dict) and int(p.get("slot_index", -1)) < len(slots)]
@@ -768,13 +789,14 @@ class MainWindow(QMainWindow):
         self.photo_list.setUpdatesEnabled(False)
         try:
             self.photo_list.clear()
-            icon_cache: dict[str, QIcon] = {}
+            icon_cache = self._photo_icon_cache
             for _order, item, name, path, is_used, relative_folder in entries:
                 thumb = str(item.get("thumbnail") or "")
                 icon = icon_cache.get(thumb)
                 if icon is None:
                     icon = QIcon(thumb) if thumb and Path(thumb).exists() else QIcon()
-                    icon_cache[thumb] = icon
+                    if len(icon_cache) < 5000:
+                        icon_cache[thumb] = icon
                 label = f"✓ {name}" if is_used else name
                 list_item = QListWidgetItem(icon, label)
                 list_item.setData(Qt.ItemDataRole.UserRole, item)
@@ -814,7 +836,9 @@ class MainWindow(QMainWindow):
         template_path = str(spread.get("template_path") or "")
         if template_path:
             self.canvas.set_template(template_path)
-            slots = detect_slots(template_path, fallback=False)
+            # A persisted hand-edited layout wins over fresh detection.
+            stored_slots = get_spread_slots(spread)
+            slots = stored_slots or detect_slots(template_path, fallback=False)
             self.canvas.set_slots(slots)
         else:
             self.canvas.set_template("")
@@ -918,6 +942,7 @@ class MainWindow(QMainWindow):
         self.canvas.clear_slot_edit_history()
         self._last_slot_boxes = boxes
         spread = self._ensure_spread()
+        set_spread_slots(spread, boxes)
         spread["placements"] = [
             p
             for p in (spread.get("placements") or [])
@@ -1036,6 +1061,8 @@ class MainWindow(QMainWindow):
         after = [list(box) for box in boxes]
         before = self._last_slot_boxes
         self._last_slot_boxes = after
+        # Persist immediately so a crash/reopen keeps the edited layout.
+        set_spread_slots(self._ensure_spread(), after)
         self.selected_slot = self.canvas.selected_slot()
         self._sync_inspector()
         if before is None or before == after:
@@ -1173,6 +1200,8 @@ class MainWindow(QMainWindow):
                 before_placements,
                 after_placements,
                 "Reset slot layout",
+                before_slots=self.canvas.slot_boxes(),
+                after_slots=raw,
             )
         )
         self.statusBar().showMessage(

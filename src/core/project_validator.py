@@ -74,9 +74,14 @@ def validate_project(spreads: Iterable[Any] | None) -> dict[str, Any]:
             entry = photo_locations.setdefault(key, {"path": photo_path, "locations": []})
             entry["locations"].append((sheet_index, slot_index))
 
-        slot_count = spread.get("slot_count")
-        if slot_count is None:
-            slot_count = (spread.get("auto_build") or {}).get("slot_count")
+        stored_slots = spread.get("slots")
+        if isinstance(stored_slots, list) and stored_slots:
+            # Hand-edited layout persisted with the project is authoritative.
+            slot_count = len(stored_slots)
+        else:
+            slot_count = spread.get("slot_count")
+            if slot_count is None:
+                slot_count = (spread.get("auto_build") or {}).get("slot_count")
         try:
             slot_count = int(slot_count or 0)
         except (TypeError, ValueError):

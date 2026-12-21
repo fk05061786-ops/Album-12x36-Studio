@@ -7,6 +7,7 @@ from typing import Any
 
 # Cache key: resolved path + mtime_ns + file size.
 _FACE_CACHE: dict[tuple[str, int, int], list[list[int]]] = {}
+_FACE_CACHE_MAX = 512
 _DETECTOR_READY = False
 _DETECTOR: tuple[str, Any] | None = None
 
@@ -121,6 +122,9 @@ def detect_faces(image: Any) -> list[list[int]]:
         faces = [_pad_box(box, width, height) for box in raw_boxes]
         faces.sort(key=lambda box: _importance(box, width, height), reverse=True)
         if path_key is not None:
+            if len(_FACE_CACHE) >= _FACE_CACHE_MAX:
+                # Simple bound: face boxes are cheap to recompute if needed again.
+                _FACE_CACHE.clear()
             _FACE_CACHE[path_key] = [list(box) for box in faces]
         return faces
     except Exception:

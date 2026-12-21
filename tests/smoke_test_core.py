@@ -687,6 +687,41 @@ def check_project_validator():
         assert project_validator.validate_project(None)["issue_count"] == 0
 
 
+def check_project_slots():
+    from src.utils import project_io as pio
+
+    spread = {"template_path": "t.psd", "placements": [{"slot_index": 0, "photo_path": "p.jpg"}]}
+    assert pio.get_spread_slots(spread) == []
+    pio.set_spread_slots(spread, [[10, 20, 300, 400], ["bad"], [0, 0, -5, 10], [500, 600, 700, 800]])
+    assert spread["slots"] == [[10, 20, 300, 400], [500, 600, 700, 800]], spread
+    assert pio.get_spread_slots(spread) == spread["slots"]
+    pio.set_spread_slots(spread, [])
+    assert "slots" not in spread
+
+    # Old project files (no slots key) load unchanged; new layouts round-trip.
+    project = pio.create_new_project(spread_count=1)
+    with tempfile.TemporaryDirectory() as td:
+        path = pio.save_project(project, Path(td) / "p.json")
+        loaded = pio.load_project(path)
+        assert loaded["spreads"][0] == {"template_path": "", "placements": []}
+        pio.set_spread_slots(loaded["spreads"][0], [[0, 0, 5400, 3600]])
+        pio.save_project(loaded, path)
+        assert pio.get_spread_slots(pio.load_project(path)["spreads"][0]) == [[0, 0, 5400, 3600]]
+
+    # The validator trusts the persisted layout over auto-build metadata.
+    report = project_validator.validate_project(
+        [
+            {
+                "template_path": "",
+                "auto_build": {"slot_count": 1},
+                "slots": [[0, 0, 100, 100], [200, 0, 100, 100], [400, 0, 100, 100]],
+                "placements": [{"slot_index": 0, "photo_path": "p.jpg"}],
+            }
+        ]
+    )
+    assert report["empty_slot_count"] == 2, report
+
+
 def check_exporter():
     assert (exporter.SHEET_WIDTH_PX, exporter.SHEET_HEIGHT_PX) == (10800, 3600)
     assert callable(exporter.render_12x36_sheet)
@@ -898,6 +933,7 @@ if __name__ == "__main__":
     check("photo_manager", check_photo_manager)
     check("recursive photo scan", check_recursive_photo_scan)
     check("project_io", check_project_io)
+    check("project slots", check_project_slots)
     check("slot_detector", check_slot_detector)
     check("slot_overrides", check_slot_overrides)
     check("psd_compositor", check_psd_compositor)

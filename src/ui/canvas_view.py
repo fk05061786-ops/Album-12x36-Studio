@@ -19,6 +19,9 @@ from src.core.template_loader import template_preview
 
 # Safe margin: 0.25 inch inside trim at 300 DPI.
 SAFE_MARGIN_PX = 75
+# Print guides (12x36 @ 300 DPI): bleed is trimmed away, the safe zone must stay intact.
+BLEED_PX = 75
+SAFE_ZONE_PX = 150
 
 # Manual slot editing: handle size in sheet pixels (visible when fitted).
 HANDLE_SIZE = 140
@@ -182,6 +185,7 @@ class CanvasView(QGraphicsView):
         self._slot_placements: dict[int, dict] = {}
         self._guide_items: list[QGraphicsItem] = []
         self._show_guides = False
+        self._show_print_guides = False
         self._selected_slot = -1
 
         # Manual slot editing state.
@@ -206,42 +210,70 @@ class CanvasView(QGraphicsView):
     def guides_visible(self) -> bool:
         return self._show_guides
 
+    def set_print_guides_visible(self, visible: bool) -> None:
+        """Bleed (0.25 in) and safe-zone (0.5 in) overlays; export output is untouched."""
+        self._show_print_guides = bool(visible)
+        self._rebuild_guides()
+
+    def print_guides_visible(self) -> bool:
+        return self._show_print_guides
+
+    def _add_guide_rect(self, inset: int, color: str, z_value: int) -> None:
+        pen = QPen(QColor(color))
+        pen.setWidth(3)
+        pen.setStyle(Qt.PenStyle.DashLine)
+        rect = QGraphicsRectItem(
+            QRectF(inset, inset, SHEET_WIDTH_PX - inset * 2, SHEET_HEIGHT_PX - inset * 2)
+        )
+        rect.setPen(pen)
+        rect.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+        rect.setZValue(z_value)
+        rect.setOpacity(0.85)
+        self._scene.addItem(rect)
+        self._guide_items.append(rect)
+
     def _rebuild_guides(self) -> None:
         for item in self._guide_items:
             self._scene.removeItem(item)
         self._guide_items = []
-        if not self._show_guides:
+        if not self._show_guides and not self._show_print_guides:
             return
 
-        # Center crease line.
-        crease_pen = QPen(QColor("#d8b86f"))
-        crease_pen.setWidth(4)
-        crease_pen.setStyle(Qt.PenStyle.DashLine)
-        crease = QGraphicsLineItem(SHEET_WIDTH_PX / 2, 0, SHEET_WIDTH_PX / 2, SHEET_HEIGHT_PX)
-        crease.setPen(crease_pen)
-        crease.setZValue(20)
-        crease.setOpacity(0.9)
-        self._scene.addItem(crease)
-        self._guide_items.append(crease)
+        if self._show_guides:
+            # Center crease line.
+            crease_pen = QPen(QColor("#d8b86f"))
+            crease_pen.setWidth(4)
+            crease_pen.setStyle(Qt.PenStyle.DashLine)
+            crease = QGraphicsLineItem(SHEET_WIDTH_PX / 2, 0, SHEET_WIDTH_PX / 2, SHEET_HEIGHT_PX)
+            crease.setPen(crease_pen)
+            crease.setZValue(20)
+            crease.setOpacity(0.9)
+            self._scene.addItem(crease)
+            self._guide_items.append(crease)
 
-        # Safe margin rectangle.
-        margin_pen = QPen(QColor("#7cc7a0"))
-        margin_pen.setWidth(3)
-        margin_pen.setStyle(Qt.PenStyle.DashLine)
-        margin = QGraphicsRectItem(
-            QRectF(
-                SAFE_MARGIN_PX,
-                SAFE_MARGIN_PX,
-                SHEET_WIDTH_PX - SAFE_MARGIN_PX * 2,
-                SHEET_HEIGHT_PX - SAFE_MARGIN_PX * 2,
+            # Safe margin rectangle.
+            margin_pen = QPen(QColor("#7cc7a0"))
+            margin_pen.setWidth(3)
+            margin_pen.setStyle(Qt.PenStyle.DashLine)
+            margin = QGraphicsRectItem(
+                QRectF(
+                    SAFE_MARGIN_PX,
+                    SAFE_MARGIN_PX,
+                    SHEET_WIDTH_PX - SAFE_MARGIN_PX * 2,
+                    SHEET_HEIGHT_PX - SAFE_MARGIN_PX * 2,
+                )
             )
-        )
-        margin.setPen(margin_pen)
-        margin.setBrush(QBrush(Qt.BrushStyle.NoBrush))
-        margin.setZValue(20)
-        margin.setOpacity(0.75)
-        self._scene.addItem(margin)
-        self._guide_items.append(margin)
+            margin.setPen(margin_pen)
+            margin.setBrush(QBrush(Qt.BrushStyle.NoBrush))
+            margin.setZValue(20)
+            margin.setOpacity(0.75)
+            self._scene.addItem(margin)
+            self._guide_items.append(margin)
+
+        if self._show_print_guides:
+            # Orange = bleed (trimmed), blue = safe zone (keep text/faces inside).
+            self._add_guide_rect(BLEED_PX, "#ff8c42", 21)
+            self._add_guide_rect(SAFE_ZONE_PX, "#3fa7ff", 22)
 
     # ---------- Slots / template ----------
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -88,6 +89,12 @@ logger = logging.getLogger(__name__)
 AUTOSAVE_INTERVAL_MS = 150_000
 
 
+def _app_icon_path() -> Path | None:
+    base = Path(getattr(sys, "_MEIPASS", Path(__file__).resolve().parents[2]))
+    candidate = base / "assets" / "Album12x36Studio.ico"
+    return candidate if candidate.is_file() else None
+
+
 class MainWindow(QMainWindow):
     """Three-pane studio workspace for assembling 12x36 album sheets."""
 
@@ -95,6 +102,11 @@ class MainWindow(QMainWindow):
         super().__init__(parent)
         self.setWindowTitle("Album 12x36 Studio")
         self.resize(1560, 900)
+        icon_path = _app_icon_path()
+        if icon_path is not None:
+            icon = QIcon(str(icon_path))
+            if not icon.isNull():
+                self.setWindowIcon(icon)
 
         self.prefs = load_preferences()
         self.project = create_new_project()
@@ -189,6 +201,8 @@ class MainWindow(QMainWindow):
         self._action_export_unplaced = QAction("Export Unplaced Photos...", self)
         self._action_export_unplaced.triggered.connect(self.export_unplaced_photos)
         self.menu_file.addAction(self._action_export_unplaced)
+        self.menu_recent = self.menu_file.addMenu("Open Recent")
+        self._refresh_recent_menu()
 
         self.menu_edit = self.menuBar().addMenu("Edit")
         self.menu_edit.addAction(self.undo_action)
@@ -1611,7 +1625,13 @@ class MainWindow(QMainWindow):
     def open_project(self) -> None:
         start = self.prefs.get("last_export_dir") or ""
         path, _ = QFileDialog.getOpenFileName(self, "Open Project", start, "Album Project (*.json)")
-        if not path:
+        if path:
+            self._open_project_path(path)
+
+    def _open_project_path(self, path: str) -> None:
+        if not Path(path).is_file():
+            self.statusBar().showMessage(f"Project not found: {path}", 4000)
+            self._refresh_recent_menu()
             return
         try:
             self.project = load_project(path)
@@ -1628,6 +1648,7 @@ class MainWindow(QMainWindow):
         self._refresh_photo_list()
         self._sync_inspector()
         self._mark_project_clean()
+        self._record_recent_project(path)
         if missing:
             QMessageBox.warning(
                 self,
@@ -1635,6 +1656,46 @@ class MainWindow(QMainWindow):
                 "Some referenced files are missing:\n" + "\n".join(missing[:15]),
             )
         self.statusBar().showMessage(f"Opened {Path(path).name}", 4000)
+
+    # ---------- Recent projects ----------
+
+    def _recent_projects(self) -> list[str]:
+        recent = self.prefs.get("recent_projects")
+        return [str(item) for item in recent if item] if isinstance(recent, list) else []
+
+    def _refresh_recent_menu(self) -> None:
+        self.menu_recent.clear()
+        recent = self._recent_projects()
+        existing = [path for path in recent if Path(path).is_file()]
+        if existing != recent:
+            # Drop entries that no longer exist, gracefully.
+            self.prefs["recent_projects"] = existing
+            save_preferences(self.prefs)
+        if not existing:
+            empty = self.menu_recent.addAction("(no recent projects)")
+            empty.setEnabled(False)
+        else:
+            for path in existing:
+                action = self.menu_recent.addAction(Path(path).name)
+                action.setToolTip(path)
+                action.triggered.connect(lambda _=False, p=path: self._open_project_path(p))
+        self.menu_recent.addSeparator()
+        clear_action = self.menu_recent.addAction("Clear Recent")
+        clear_action.setEnabled(bool(existing))
+        clear_action.triggered.connect(self._clear_recent_projects)
+
+    def _record_recent_project(self, path: str) -> None:
+        resolved = str(Path(path).resolve())
+        recent = [p for p in self._recent_projects() if str(Path(p)) != str(Path(resolved))]
+        recent.insert(0, resolved)
+        self.prefs["recent_projects"] = recent[:10]
+        save_preferences(self.prefs)
+        self._refresh_recent_menu()
+
+    def _clear_recent_projects(self) -> None:
+        self.prefs["recent_projects"] = []
+        save_preferences(self.prefs)
+        self._refresh_recent_menu()
 
     def save_project(self) -> None:
         start = str(self.project.get("project_path") or self.prefs.get("last_export_dir") or "album_project.json")
@@ -1655,6 +1716,7 @@ class MainWindow(QMainWindow):
         self._mark_project_clean()
         # A saved project no longer needs a recovery prompt.
         clear_recovery_files()
+        self._record_recent_project(path)
         self.statusBar().showMessage(f"Saved {Path(path).name}", 4000)
 
     # ---------- Export / build ----------

@@ -71,9 +71,14 @@ try {
         Write-Host "cv2 not installed: skipping (MediaPipe/Pillow fallback is used)."
     }
 
-    $icon = Join-Path $repoRoot "src/ui/app.ico"
+    $icon = Join-Path $repoRoot "assets\Album12x36Studio.ico"
     if (Test-Path $icon) {
-        $pyInstallerArgs += @("--icon", $icon)
+        $pyInstallerArgs += @(
+            "--icon", $icon,
+            "--add-data", "assets/Album12x36Studio.ico;assets"
+        )
+    } else {
+        Write-Host "assets\Album12x36Studio.ico not found: building with the default icon."
     }
 
     $pyInstallerArgs += "src/main.py"

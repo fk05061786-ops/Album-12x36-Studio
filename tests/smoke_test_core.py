@@ -27,6 +27,7 @@ from src.utils import fs_ops  # noqa: E402
 from src.utils import qt_compat  # noqa: E402
 from src.core import project_manager  # noqa: E402
 from src.ui import ui_state  # noqa: E402
+from src.core import preview3d  # noqa: E402
 from src.core import export_presets  # noqa: E402
 
 
@@ -753,6 +754,17 @@ def check_qt_compat_and_ui_state():
     sel = ui_state.summarize_selection(spread, 1)
     assert sel['placement_count'] == 2 and sel['selected_photo'] == 'b.jpg'
 
+def check_preview3d_logic():
+    st = preview3d.compute_page_turn(0, 3, 0.5, 'next')
+    assert st.angle_deg == -90.0 and st.direction == 'next'
+    st2 = preview3d.compute_page_turn(2, 3, 1.2, 'prev')
+    assert st2.progress == 1.0 and st2.angle_deg == 180.0
+    proj = project_io.create_new_project('X', spread_count=2)
+    frames = preview3d.preview_sequence(proj, width=1200, height=400)
+    assert len(frames) == 2
+    assert frames[0]['sheet_rect']['width'] == 1200
+    assert frames[0]['placement_count'] == 0
+
 
 def check_decoration_types():
     assert {
@@ -874,6 +886,7 @@ if __name__ == "__main__":
     check("export_presets validation and plan", check_export_presets_validation_and_plan)
     check("fs_ops atomic and fingerprint", check_fs_ops_atomic_and_fingerprint)
     check("qt_compat and ui_state", check_qt_compat_and_ui_state)
+    check("preview3d logic", check_preview3d_logic)
     check("decoration types", check_decoration_types)
     check("decoration dataclass", check_decoration_dataclass)
     check("decoration clamp", check_decoration_clamp)

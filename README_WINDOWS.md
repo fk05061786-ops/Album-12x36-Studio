@@ -48,3 +48,8 @@ First-run checks on Windows:
 3. Confirm thumbnails appear with correct orientation (EXIF).
 4. Save a project JSON, reopen it, and check paths/ spreads.
 5. Export one sheet at 300 DPI and verify the JPG opens at 10800×3600.
+
+## Mobile-pass status (Termux)
+- Parts 7-12 mobile-compatible core/data slices completed with headless smoke tests.
+- Windows GUI runtime, real PSD visual QA, and PyInstaller packaging: **PC_PENDING / NOT_RUN** on Termux.
+- See `WINDOWS_HANDOFF.md` for the full PC checklist.

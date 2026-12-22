@@ -100,6 +100,28 @@ def _paste_overlay(canvas, image, Image) -> None:
     canvas.paste(overlay, (0, 0), mask=overlay)
 
 
+def _draw_slot_marker(canvas, box, Image, color=(255, 152, 0, 255), width: int = 10) -> None:
+    """Draw a visible marker so an unfilled or unreadable slot is never silently blank."""
+    try:
+        x, y, w, h = (int(round(float(v))) for v in box)
+    except (TypeError, ValueError):
+        return
+    x = max(0, min(x, canvas.width - 1))
+    y = max(0, min(y, canvas.height - 1))
+    w = max(1, min(w, canvas.width - x))
+    h = max(1, min(h, canvas.height - y))
+    from PIL import ImageDraw
+
+    overlay = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    stroke = max(1, min(int(width), max(1, w // 4), max(1, h // 4)))
+    draw.rectangle([x, y, x + w - 1, y + h - 1], outline=color, width=stroke)
+    cross = max(2, stroke // 2)
+    draw.line([x, y, x + w - 1, y + h - 1], fill=color, width=cross)
+    draw.line([x + w - 1, y, x, y + h - 1], fill=color, width=cross)
+    canvas.paste(overlay, (0, 0), mask=overlay)
+
+
 def _clear_flat_fills(overlay, boxes, Image):
     """Erase flat opaque foreground fills that fully cover a photo box.
 
@@ -360,30 +382,41 @@ def _save_pdf(pages: list, final_path: Path) -> Path:
 def _render_spread(spread: dict, Image, ImageOps):
     template_path = spread.get("template_path", "") if isinstance(spread, dict) else ""
     placements = spread.get("placements", []) if isinstance(spread, dict) else []
+    stored_slots = spread.get("slots") if isinstance(spread, dict) else None
     canvas = Image.new("RGB", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), (255, 255, 255))
     # Template artwork is the base layer; photos go between base and foreground.
     foreground = _apply_template(canvas, template_path or "", Image)
+    marker_boxes: list[list[int]] = []
     for item in placements:
         if not isinstance(item, dict):
             continue
         photo_path = item.get("photo_path") or item.get("path")
         box = item.get("box")
         if not photo_path or not box or len(box) != 4:
+            if box and len(box) == 4:
+                marker_boxes.append(box)
             continue
-        with open_photo(photo_path) as img:
-            fitted = _fit_placement(
-                img,
-                box,
-                item.get("zoom", 1.0),
-                item.get("pan_x", 0.0),
-                item.get("pan_y", 0.0),
-                item.get("rotation", 0.0),
-                Image,
-                ImageOps,
-            )
-            if fitted is not None:
-                photo, (px, py), _ = fitted
-                canvas.paste(photo, (px, py))
+        try:
+            with open_photo(photo_path) as img:
+                fitted = _fit_placement(
+                    img,
+                    box,
+                    item.get("zoom", 1.0),
+                    item.get("pan_x", 0.0),
+                    item.get("pan_y", 0.0),
+                    item.get("rotation", 0.0),
+                    Image,
+                    ImageOps,
+                )
+        except Exception as exc:
+            # A broken photo must not abort the whole export or vanish silently.
+            logger.warning("Photo could not be rendered (%s): %s", photo_path, exc)
+            fitted = None
+        if fitted is not None:
+            photo, (px, py), _ = fitted
+            canvas.paste(photo, (px, py))
+        else:
+            marker_boxes.append(box)
     if foreground is not None:
         # Empty placeholder fills kept above the split must not hide photos.
         foreground = _clear_flat_fills(
@@ -394,6 +427,21 @@ def _render_spread(spread: dict, Image, ImageOps):
     if foreground is not None:
         # Frames, borders, text and ornaments sit above the client photos.
         canvas.paste(foreground, (0, 0), mask=foreground)
+    # Keep detected-but-unfilled slots visible for the operator.
+    if isinstance(stored_slots, list) and stored_slots:
+        filled = set()
+        for position, item in enumerate(placements):
+            if not isinstance(item, dict):
+                continue
+            try:
+                filled.add(int(item.get("slot_index", position)))
+            except (TypeError, ValueError):
+                filled.add(position)
+        for slot_index, slot in enumerate(stored_slots):
+            if slot_index not in filled and isinstance(slot, (list, tuple)) and len(slot) == 4:
+                marker_boxes.append(list(slot))
+    for box in marker_boxes:
+        _draw_slot_marker(canvas, box, Image)
     return canvas
 
 
@@ -411,6 +459,48 @@ def render_12x36_sheet(
     return _save_raster(canvas, Path(output_path), "jpeg", quality)
 
 
+def export_unplaced_photos(
+    project_data: dict[str, Any],
+    output_dir: str | Path,
+    all_photo_paths: list[str] | None = None,
+) -> list[Path]:
+    """Copy client photos that are not placed on any sheet into <output>/Unplaced.
+
+    ``all_photo_paths`` is the loaded photo folder (preferred). Older projects
+    may instead carry ``photo_paths`` or ``unplaced_photos`` in their JSON.
+    Files are copied, never moved, so the original folder stays untouched.
+    """
+    from src.core.photo_manager import copy_unplaced_photos
+
+    raw_candidates: list[str] = [str(raw) for raw in (all_photo_paths or []) if raw]
+    if not raw_candidates:
+        for key in ("photo_paths", "unplaced_photos"):
+            value = project_data.get(key)
+            if isinstance(value, (list, tuple)):
+                raw_candidates.extend(str(item) for item in value if item)
+    if not raw_candidates:
+        return []
+
+    candidates: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_candidates:
+        key = os.path.normcase(os.path.abspath(raw))
+        if key not in seen:
+            seen.add(key)
+            candidates.append(raw)
+
+    placed: list[str] = []
+    for spread in project_data.get("spreads") or []:
+        if not isinstance(spread, dict):
+            continue
+        for item in spread.get("placements") or []:
+            if isinstance(item, dict):
+                raw = item.get("photo_path") or item.get("path")
+                if raw:
+                    placed.append(str(raw))
+    return copy_unplaced_photos(candidates, placed, Path(output_dir) / "Unplaced")
+
+
 def export_project_sheets(
     project_data: dict[str, Any],
     output_dir: str | Path,
@@ -418,11 +508,13 @@ def export_project_sheets(
     quality: int = 95,
     fmt: str = "jpeg",
     client_name: str | None = None,
+    all_photo_paths: list[str] | None = None,
 ) -> list[Path]:
     """Export every spread as JPEG/PNG/TIFF sheets or one multi-page PDF.
 
     Files are validated after writing and only then moved into place, so a
-    returned path is always a complete 10800x3600 @ 300 DPI export.
+    returned path is always a complete 10800x3600 @ 300 DPI export. Any loaded
+    photo that is not placed on a sheet is copied to <output>/Unplaced.
     """
     export_format = normalize_format(fmt)
     output = Path(output_dir)
@@ -445,6 +537,7 @@ def export_project_sheets(
         if progress_callback:
             progress_callback(total, total, str(pdf_path))
         _save_pdf(pages, pdf_path)
+        export_unplaced_photos(project_data, output, all_photo_paths)
         return [pdf_path]
 
     exported: list[Path] = []
@@ -455,6 +548,7 @@ def export_project_sheets(
         canvas = _render_spread(spread, Image, ImageOps)
         _save_raster(canvas, out_path, export_format, quality)
         exported.append(out_path)
+    export_unplaced_photos(project_data, output, all_photo_paths)
     return exported
 
 
@@ -466,6 +560,7 @@ __all__ = [
     "SHEET_WIDTH_PX",
     "MAX_ZOOM",
     "export_project_sheets",
+    "export_unplaced_photos",
     "normalize_format",
     "render_12x36_sheet",
     "sanitize_client_name",

@@ -1842,6 +1842,9 @@ class MainWindow(QMainWindow):
                 quality=int(self.prefs.get("jpg_quality", 95)),
                 fmt=export_format,
                 client_name=client_name,
+                all_photo_paths=[
+                    str(photo.get("path")) for photo in self.photos if photo.get("path")
+                ],
             )
             progress.setValue(len(spreads))
         except Exception as exc:

@@ -24,6 +24,7 @@ from src.core import (  # noqa: E402
 )
 from src.utils import project_io  # noqa: E402
 from src.core import project_manager  # noqa: E402
+from src.core import export_presets  # noqa: E402
 
 
 def check(name: str, fn) -> None:
@@ -712,6 +713,17 @@ def check_project_manager_recent_and_backup():
         assert loaded["name"] == "A"
         assert isinstance(missing, list)
 
+def check_export_presets_validation_and_plan():
+    p = export_presets.get_preset('print_300')
+    assert p.width_px == 10800 and p.height_px == 3600 and p.dpi == 300
+    bad = export_presets.validate_export_settings(width_px=100, height_px=100, dpi=0, quality=200)
+    assert bad['ok'] is False
+    project = project_io.create_new_project('X', spread_count=2)
+    plan = export_presets.plan_export(project, '/tmp/out', 'print_300')
+    assert plan['count'] == 2
+    assert plan['files'][0].endswith('sheet_01.jpg')
+    assert plan['validation']['ok'] is True
+
 
 def check_decoration_types():
     assert {
@@ -830,6 +842,7 @@ if __name__ == "__main__":
     check("template_library scan and roundtrip", check_template_library_scan_and_roundtrip)
     check("project_manager shape and spreads", check_project_manager_shape_and_spreads)
     check("project_manager recent and backup", check_project_manager_recent_and_backup)
+    check("export_presets validation and plan", check_export_presets_validation_and_plan)
     check("decoration types", check_decoration_types)
     check("decoration dataclass", check_decoration_dataclass)
     check("decoration clamp", check_decoration_clamp)

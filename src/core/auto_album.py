@@ -177,16 +177,21 @@ def _pick_reuse(
     spread_used: set[int],
     use_counts: dict[int, int],
     max_index: int | None = None,
+    min_index: int = 0,
 ) -> int | None:
     """Best photo when every unique photo has been used; spreads reuse evenly.
 
-    ``max_index`` keeps a reused photo from jumping ahead of the sheet's serial
-    block, so a duplicate never makes the album look out of order.
+    ``min_index``/``max_index`` keep a reused photo inside the sheet's serial
+    block, so a duplicate can neither jump ahead of nor fall behind the album
+    order.
     """
     if not photos:
         return None
     highest = len(photos) - 1 if max_index is None else min(max_index, len(photos) - 1)
-    candidates = range(highest + 1) if highest >= 0 else range(len(photos))
+    lowest = max(0, min_index)
+    if highest < lowest:
+        lowest, highest = 0, len(photos) - 1
+    candidates = range(lowest, highest + 1)
     return min(
         candidates,
         key=lambda index: _match_key(slot_box, photos[index], index, spread_used, use_counts),
@@ -704,14 +709,15 @@ def build_album_spreads(
         spread_used_sets.append(set())
         serial_ranges.append((0, 0))
 
-    # Phase B: fill leftover slots with evenly reused photos.  Reuse never jumps
-    # ahead of the sheet's serial block, so a duplicate cannot break the order.
+    # Phase B: fill leftover slots with evenly reused photos.  Reuse stays inside
+    # the sheet's serial block, so a duplicate cannot break the album order.
     if normalized_photos:
         for spread, spread_used, (serial_start, serial_end) in zip(
             spreads, spread_used_sets, serial_ranges
         ):
             boxes = spread.get("slots") or boxes_by_path.get(spread["template_path"]) or fallback
             max_index = (serial_end - 1) if serial_end else len(normalized_photos) - 1
+            min_index = (serial_start - 1) if serial_start else 0
             filled = {
                 int(item.get("slot_index", -1))
                 for item in spread["placements"]
@@ -726,6 +732,7 @@ def build_album_spreads(
                     spread_used,
                     photo_use_counts,
                     max_index=max_index,
+                    min_index=min_index,
                 )
                 if photo_index is None:
                     continue

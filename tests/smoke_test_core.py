@@ -23,6 +23,7 @@ from src.core import (  # noqa: E402
     template_loader,
 )
 from src.utils import project_io  # noqa: E402
+from src.core import project_manager  # noqa: E402
 
 
 def check(name: str, fn) -> None:
@@ -681,6 +682,36 @@ def check_template_library_scan_and_roundtrip():
         assert lib2.list_all()[0].name == "x"
         assert lib2.recent[0] == str((tdir / "x.png"))
 
+def check_project_manager_shape_and_spreads():
+    p = project_manager.ensure_project_shape({})
+    assert len(p["spreads"]) == 1
+    p["spreads"][0]["template_path"] = "t.psd"
+    p["spreads"][0]["placements"].append({"photo_path": "a.jpg", "box": [0,0,1,1]})
+    p2 = project_manager.duplicate_spread(p, 0)
+    assert len(p2["spreads"]) == 2
+    assert p2["spreads"][1]["placements"][0]["photo_path"] == "a.jpg"
+    p3 = project_manager.move_spread(p2, 1, 0)
+    assert p3["spreads"][0]["placements"][0]["photo_path"] == "a.jpg"
+    p4 = project_manager.delete_spread(p3, 0)
+    assert len(p4["spreads"]) == 1
+
+
+def check_project_manager_recent_and_backup():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        reg = tmp / "recent.json"
+        proj = tmp / "album.json"
+        project_manager.save_project_safe(project_io.create_new_project("A"), proj)
+        recent = project_manager.add_recent_project(reg, proj, "A")
+        assert recent[0]["name"] == "A"
+        recent2 = project_manager.list_recent_projects(reg)
+        assert recent2[0]["path"] == str(proj)
+        b = project_manager.backup_project(proj)
+        assert b.exists()
+        loaded, missing = project_manager.load_project_safe(proj)
+        assert loaded["name"] == "A"
+        assert isinstance(missing, list)
+
 
 def check_decoration_types():
     assert {
@@ -797,6 +828,8 @@ if __name__ == "__main__":
     check("template_library crud", check_template_library_crud)
     check("template_library annotations", check_template_library_annotations)
     check("template_library scan and roundtrip", check_template_library_scan_and_roundtrip)
+    check("project_manager shape and spreads", check_project_manager_shape_and_spreads)
+    check("project_manager recent and backup", check_project_manager_recent_and_backup)
     check("decoration types", check_decoration_types)
     check("decoration dataclass", check_decoration_dataclass)
     check("decoration clamp", check_decoration_clamp)

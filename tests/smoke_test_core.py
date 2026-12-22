@@ -24,7 +24,9 @@ from src.core import (  # noqa: E402
 )
 from src.utils import project_io  # noqa: E402
 from src.utils import fs_ops  # noqa: E402
+from src.utils import qt_compat  # noqa: E402
 from src.core import project_manager  # noqa: E402
+from src.ui import ui_state  # noqa: E402
 from src.core import export_presets  # noqa: E402
 
 
@@ -739,6 +741,18 @@ def check_fs_ops_atomic_and_fingerprint():
         missing = fs_ops.file_fingerprint(tmp / 'nope')
         assert missing['exists'] is False
 
+def check_qt_compat_and_ui_state():
+    summary = qt_compat.qt_runtime_summary()
+    assert isinstance(summary.get('pyside6_available'), bool)
+    # ui_state is pure logic
+    assert ui_state.clamp_index(5, 3) == 2
+    assert ui_state.next_index(1, 3) == 2
+    assert ui_state.prev_index(0, 3) == 0
+    assert ui_state.visible_page_window(10, 5, radius=1) == [4,5,6]
+    spread = {'template_path':'t.psd','placements':[{'photo_path':'a.jpg'},{'photo_path':'b.jpg'}]}
+    sel = ui_state.summarize_selection(spread, 1)
+    assert sel['placement_count'] == 2 and sel['selected_photo'] == 'b.jpg'
+
 
 def check_decoration_types():
     assert {
@@ -859,6 +873,7 @@ if __name__ == "__main__":
     check("project_manager recent and backup", check_project_manager_recent_and_backup)
     check("export_presets validation and plan", check_export_presets_validation_and_plan)
     check("fs_ops atomic and fingerprint", check_fs_ops_atomic_and_fingerprint)
+    check("qt_compat and ui_state", check_qt_compat_and_ui_state)
     check("decoration types", check_decoration_types)
     check("decoration dataclass", check_decoration_dataclass)
     check("decoration clamp", check_decoration_clamp)

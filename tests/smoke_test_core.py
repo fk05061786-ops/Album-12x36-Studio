@@ -19,6 +19,7 @@ from src.core import (  # noqa: E402
     slot_detector,
     slot_overrides,
     smart_crop,
+    template_library,
     template_loader,
 )
 from src.utils import project_io  # noqa: E402
@@ -607,6 +608,80 @@ def check_photo_enhancement_roundtrip_placement():
     assert restored.to_dict() == enh
 
 
+def _make_test_png(path: Path, size=(100, 50), rgba=(1, 2, 3, 255)) -> None:
+    from PIL import Image
+
+    Image.new("RGBA", size, rgba).save(path, "PNG")
+
+
+def check_template_library_entry():
+    e = template_library.TemplateEntry(name="t", path="/tmp/t.psd", format="psd")
+    assert e.category == template_library.DEFAULT_CATEGORY
+    assert e.tags == []
+    assert e.favorite is False
+    dd = e.to_dict()
+    assert dd["name"] == "t" and dd["format"] == "psd"
+    e2 = template_library.TemplateEntry.from_dict(dd)
+    assert e2.to_dict() == dd
+
+
+def check_template_library_crud():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        lib = template_library.TemplateLibrary()
+        p = tmp / "a.psd"
+        _make_test_png(p)
+        e = template_library.TemplateEntry(name="a", path=str(p), format="psd", is_12x36=True, tags=["wedding"])
+        lib.add(e)
+        assert len(lib) == 1
+        assert str(p) in lib
+        assert lib.get(p).name == "a"
+        assert lib.list_all()[0].path == str(p)
+        assert lib.search("wed")[0].name == "a"
+        assert lib.search("missing") == []
+        assert lib.filter_by_category("uncategorized")[0].name == "a"
+        assert lib.filter_by_format("psd")[0].name == "a"
+        assert lib.filter_12x36()[0].name == "a"
+
+
+def check_template_library_annotations():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        lib = template_library.TemplateLibrary()
+        p = tmp / "b.png"
+        _make_test_png(p)
+        lib.add(template_library.TemplateEntry(name="b", path=str(p), format="png"))
+        assert lib.set_favorite(p, True) is True
+        assert lib.favorites()[0].name == "b"
+        assert lib.set_category(p, "wedding") is True
+        assert lib.filter_by_category("wedding")[0].name == "b"
+        assert lib.add_tags(p, ["gold", "classic", "gold"]) is True
+        assert lib.get(p).tags == ["gold", "classic"]
+        assert lib.remove_tag(p, "gold") is True
+        assert lib.get(p).tags == ["classic"]
+        assert lib.set_favorite(tmp / "nope.png", True) is False
+
+
+def check_template_library_scan_and_roundtrip():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        tdir = tmp / "tpls"
+        tdir.mkdir()
+        _make_test_png(tdir / "x.png", size=(120, 40), rgba=(10, 20, 30, 255))
+        lib = template_library.TemplateLibrary()
+        count = lib.scan_folder(tdir)
+        assert count == 1
+        assert len(lib) == 1
+        entry = lib.list_all()[0]
+        assert entry.name == "x"
+        assert entry.path == str((tdir / "x.png"))
+        dd = lib.to_dict()
+        lib2 = template_library.TemplateLibrary.from_dict(dd)
+        assert len(lib2) == 1
+        assert lib2.list_all()[0].name == "x"
+        assert lib2.recent[0] == str((tdir / "x.png"))
+
+
 def check_decoration_types():
     assert {
         decoration_system.DecorationType.STICKER,
@@ -718,6 +793,10 @@ if __name__ == "__main__":
     check("photo_enhancement apply changes", check_photo_enhancement_apply_changes)
     check("photo_enhance photo missing", check_photo_enhance_photo_missing)
     check("photo_enhancement placement roundtrip", check_photo_enhancement_roundtrip_placement)
+    check("template_library entry", check_template_library_entry)
+    check("template_library crud", check_template_library_crud)
+    check("template_library annotations", check_template_library_annotations)
+    check("template_library scan and roundtrip", check_template_library_scan_and_roundtrip)
     check("decoration types", check_decoration_types)
     check("decoration dataclass", check_decoration_dataclass)
     check("decoration clamp", check_decoration_clamp)

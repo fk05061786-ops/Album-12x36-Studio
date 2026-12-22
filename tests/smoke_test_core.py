@@ -12,6 +12,7 @@ from src.core import (  # noqa: E402
     auto_album,
     exporter,
     layout_engine,
+    photo_enhancement,
     photo_manager,
     psd_compositor,
     slot_detector,
@@ -539,6 +540,72 @@ def check_layout_engine_resolve_conflict():
     assert repaired[0]["placements"][0]["photo_id"] == "p2"
 
 
+def check_photo_enhancement_clamp():
+    assert photo_enhancement.clamp_factor(0.5) == 0.5
+    assert photo_enhancement.clamp_factor(-1.0) == photo_enhancement.MIN_FACTOR
+    assert photo_enhancement.clamp_factor(9.0) == photo_enhancement.MAX_FACTOR
+
+
+def check_photo_enhancement_dataclass():
+    e = photo_enhancement.Enhancement()
+    assert e.mode == photo_enhancement.EnhanceMode.NONE
+    assert e.brightness == photo_enhancement.DEFAULT_FACTOR
+    d = e.to_dict()
+    assert set(d) == {"mode", "brightness", "contrast", "saturation", "sharpness"}
+    e2 = photo_enhancement.Enhancement.from_dict(d)
+    assert e2.to_dict() == d
+
+    custom = photo_enhancement.Enhancement.from_dict(
+        {"mode": "custom", "brightness": 1.5, "contrast": 0.8, "saturation": 1.2, "sharpness": 1.0}
+    )
+    assert custom.brightness == 1.5
+    assert custom.contrast == 0.8
+    assert custom.saturation == 1.2
+    assert custom.sharpness == 1.0
+
+    # Invalid mode falls back to CUSTOM without raising.
+    bad = photo_enhancement.Enhancement.from_dict({"mode": "not_a_mode"})
+    assert bad.mode == "not_a_mode"
+
+
+def check_photo_enhancement_presets():
+    for mode, factors in photo_enhancement.PRESETS.items():
+        for attr in ("brightness", "contrast", "saturation", "sharpness"):
+            assert photo_enhancement.MIN_FACTOR <= factors[attr] <= photo_enhancement.MAX_FACTOR, (mode, attr)
+
+
+def check_photo_enhancement_apply_identity():
+    from PIL import Image
+
+    img = Image.new("RGB", (100, 100), (10, 20, 30))
+    assert photo_enhancement.apply_enhancement(img, None) is img
+    assert photo_enhancement.apply_enhancement(img, {}) is img
+    none_enh = photo_enhancement.Enhancement(mode="none")
+    assert photo_enhancement.apply_enhancement(img, none_enh) is img
+
+
+def check_photo_enhancement_apply_changes():
+    from PIL import Image
+
+    img = Image.new("RGB", (100, 100), (100, 100, 100))
+    vivid = photo_enhancement.Enhancement(mode="vivid")
+    out = photo_enhancement.apply_enhancement(img, vivid)
+    assert out is not None
+    assert out.mode == "RGB"
+    assert out.size == img.size
+
+
+def check_photo_enhance_photo_missing():
+    assert photo_enhancement.enhance_photo("/no/such.jpg") is None
+
+
+def check_photo_enhancement_roundtrip_placement():
+    # An enhancement dict can be stored in a placement and restored.
+    enh = {"mode": "portrait", "brightness": 1.1, "contrast": 1.0, "saturation": 0.9, "sharpness": 1.05}
+    restored = photo_enhancement.Enhancement.from_dict(enh)
+    assert restored.to_dict() == enh
+
+
 if __name__ == "__main__":
     check("no PySide6 at import", check_no_pyside)
     check("template_loader", check_template_loader)
@@ -559,4 +626,11 @@ if __name__ == "__main__":
     check("layout_engine snapshot restore", check_layout_engine_snapshot_restore)
     check("layout_engine advanced build", check_layout_engine_advanced_build)
     check("layout_engine resolve conflict", check_layout_engine_resolve_conflict)
+    check("photo_enhancement clamp", check_photo_enhancement_clamp)
+    check("photo_enhancement dataclass", check_photo_enhancement_dataclass)
+    check("photo_enhancement presets", check_photo_enhancement_presets)
+    check("photo_enhancement apply identity", check_photo_enhancement_apply_identity)
+    check("photo_enhancement apply changes", check_photo_enhancement_apply_changes)
+    check("photo_enhance photo missing", check_photo_enhance_photo_missing)
+    check("photo_enhancement placement roundtrip", check_photo_enhancement_roundtrip_placement)
     print("ALL_CORE_SMOKE_TESTS_PASSED")

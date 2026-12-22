@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.core import (  # noqa: E402
     auto_album,
+    decoration_system,
     exporter,
     layout_engine,
     photo_enhancement,
@@ -606,6 +607,90 @@ def check_photo_enhancement_roundtrip_placement():
     assert restored.to_dict() == enh
 
 
+def check_decoration_types():
+    assert {
+        decoration_system.DecorationType.STICKER,
+        decoration_system.DecorationType.FRAME,
+        decoration_system.DecorationType.TEXT,
+        decoration_system.DecorationType.MASK,
+    } == set(decoration_system.DecorationType)
+
+
+def check_decoration_dataclass():
+    d = decoration_system.Decoration()
+    assert d.decoration_type == decoration_system.DecorationType.STICKER
+    assert d.box == [0, 0, 200, 200]
+    assert d.opacity == decoration_system.DEFAULT_OPACITY
+    assert d.scale == decoration_system.DEFAULT_SCALE
+    assert d.z_order == 0
+
+    dd = d.to_dict()
+    assert set(dd) == {"decoration_type", "asset_path", "box", "rotation", "opacity", "scale", "z_order"}
+    d2 = decoration_system.Decoration.from_dict(dd)
+    assert d2.to_dict() == dd
+
+    custom = decoration_system.Decoration.from_dict(
+        {
+            "decoration_type": "text",
+            "asset_path": "Hello",
+            "box": [100, 100, 500, 300],
+            "rotation": 45.0,
+            "opacity": 0.5,
+            "scale": 1.5,
+            "z_order": 10,
+        }
+    )
+    assert custom.decoration_type == "text"
+    assert custom.asset_path == "Hello"
+    assert custom.box == [100, 100, 500, 300]
+    assert custom.rotation == 45.0
+    assert custom.opacity == 0.5
+    assert custom.scale == 1.5
+    assert custom.z_order == 10
+
+
+def check_decoration_clamp():
+    assert decoration_system.clamp_opacity(0.5) == 0.5
+    assert decoration_system.clamp_opacity(-0.2) == decoration_system.MIN_OPACITY
+    assert decoration_system.clamp_opacity(1.5) == decoration_system.MAX_OPACITY
+    assert decoration_system.clamp_scale(0.0) > 0
+
+
+def check_decoration_box_validation():
+    # Box clamped into the sheet.
+    assert decoration_system.validate_decoration_box([10700, 3500, 5000, 5000]) == [
+        5800,
+        0,
+        5000,
+        3600,
+    ]
+    # Undersized boxes are raised to MIN_DECORATION_PX.
+    assert decoration_system.validate_decoration_box([10, 10, 5, 5]) == [10, 10, 20, 20]
+    # Negative clamped to zero.
+    assert decoration_system.validate_decoration_box([-100, -50, 300, 300])[:2] == [0, 0]
+
+
+def check_decoration_library():
+    lib = decoration_system.DecorationLibrary()
+    d = decoration_system.Decoration(decoration_type="sticker", asset_path="x.png")
+    lib.add("my_sticker", d)
+    assert "my_sticker" in lib
+    assert lib.get("my_sticker").asset_path == "x.png"
+    assert lib.get("missing") is None
+    assert lib.list_names() == ["my_sticker"]
+
+
+def check_builtin_library():
+    lib = decoration_system.builtin_library()
+    for name in ("gold_frame", "wreath_sticker", "date_text", "vignette_mask"):
+        assert name in lib, lib.list_names()
+        dec = lib.get(name)
+        assert dec.box[2] > 0 and dec.box[3] > 0
+        assert 0.0 <= dec.opacity <= 1.0
+    # Frame spans the full sheet.
+    assert lib.get("gold_frame").box == [0, 0, 10800, 3600]
+
+
 if __name__ == "__main__":
     check("no PySide6 at import", check_no_pyside)
     check("template_loader", check_template_loader)
@@ -633,4 +718,10 @@ if __name__ == "__main__":
     check("photo_enhancement apply changes", check_photo_enhancement_apply_changes)
     check("photo_enhance photo missing", check_photo_enhance_photo_missing)
     check("photo_enhancement placement roundtrip", check_photo_enhancement_roundtrip_placement)
+    check("decoration types", check_decoration_types)
+    check("decoration dataclass", check_decoration_dataclass)
+    check("decoration clamp", check_decoration_clamp)
+    check("decoration box validation", check_decoration_box_validation)
+    check("decoration library", check_decoration_library)
+    check("builtin library", check_builtin_library)
     print("ALL_CORE_SMOKE_TESTS_PASSED")

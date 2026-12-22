@@ -23,6 +23,7 @@ from src.core import (  # noqa: E402
     template_loader,
 )
 from src.utils import project_io  # noqa: E402
+from src.utils import fs_ops  # noqa: E402
 from src.core import project_manager  # noqa: E402
 from src.core import export_presets  # noqa: E402
 
@@ -724,6 +725,20 @@ def check_export_presets_validation_and_plan():
     assert plan['files'][0].endswith('sheet_01.jpg')
     assert plan['validation']['ok'] is True
 
+def check_fs_ops_atomic_and_fingerprint():
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+        p = tmp / 'x.txt'
+        fs_ops.atomic_write_text(p, 'hello')
+        assert p.read_text() == 'hello'
+        b = tmp / 'b.bin'
+        fs_ops.atomic_write_bytes(b, b'\x00\x01')
+        assert b.read_bytes() == b'\x00\x01'
+        fp = fs_ops.file_fingerprint(b)
+        assert fp['exists'] is True and fp['size'] == 2
+        missing = fs_ops.file_fingerprint(tmp / 'nope')
+        assert missing['exists'] is False
+
 
 def check_decoration_types():
     assert {
@@ -843,6 +858,7 @@ if __name__ == "__main__":
     check("project_manager shape and spreads", check_project_manager_shape_and_spreads)
     check("project_manager recent and backup", check_project_manager_recent_and_backup)
     check("export_presets validation and plan", check_export_presets_validation_and_plan)
+    check("fs_ops atomic and fingerprint", check_fs_ops_atomic_and_fingerprint)
     check("decoration types", check_decoration_types)
     check("decoration dataclass", check_decoration_dataclass)
     check("decoration clamp", check_decoration_clamp)

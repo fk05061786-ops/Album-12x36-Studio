@@ -33,11 +33,12 @@ def create_new_project(name: str = DEFAULT_PROJECT_NAME, spread_count: int = 1) 
 
 
 def save_project(project_data: dict[str, Any], output_path: str | Path) -> Path:
-    """Save project data to a local JSON file, creating parent dirs if needed."""
+    """Save project data to a local JSON file atomically."""
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as fh:
-        json.dump(project_data, fh, ensure_ascii=False, indent=2)
+    from src.utils.fs_ops import atomic_write_text
+
+    atomic_write_text(path, json.dumps(project_data, ensure_ascii=False, indent=2))
     return path
 
 

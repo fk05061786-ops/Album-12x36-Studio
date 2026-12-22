@@ -11,6 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.core import (  # noqa: E402
     auto_album,
     exporter,
+    layout_engine,
     photo_manager,
     psd_compositor,
     slot_detector,
@@ -465,6 +466,79 @@ def check_smart_crop():
     ) == (500, 538)
 
 
+def check_layout_engine_fallback_slots():
+    slots = layout_engine.fallback_slots("/no/such.png", expected_count=4)
+    assert len(slots) == 4, slots
+    for x, y, w, h in slots:
+        assert 0 <= x <= layout_engine.SHEET_WIDTH_PX - w
+        assert 0 <= y <= layout_engine.SHEET_HEIGHT_PX - h
+
+
+def check_layout_engine_conflict_analysis():
+    photos = [
+        {"id": "p1", "path": "/tmp/p1.jpg", "width": 6000, "height": 4000, "orientation": "landscape", "aspect": 1.5},
+        {"id": "p2", "path": "/tmp/p2.jpg", "width": 4000, "height": 6000, "orientation": "portrait", "aspect": 0.667},
+    ]
+    # Landscape photo in a portrait slot -> conflict.
+    spreads = [
+        {
+            "template_path": "/tmp/t.psd",
+            "placements": [
+                {"slot_index": 0, "photo_id": "p1", "photo_path": "/tmp/p1.jpg", "box": [0, 0, 1350, 1800]},
+                {"slot_index": 1, "photo_id": "p2", "photo_path": "/tmp/p2.jpg", "box": [1350, 0, 1350, 1800]},
+            ],
+        }
+    ]
+    conflicts = layout_engine.analyze_conflicts(spreads, photos)
+    assert len(conflicts) == 1, conflicts
+    assert conflicts[0].reason == "orientation_mismatch", conflicts[0]
+    assert conflicts[0].photo_id == "p1"
+
+
+def check_layout_engine_snapshot_restore():
+    spreads = [{"template_path": "/tmp/t.psd", "placements": [{"slot_index": 0, "photo_id": "p1"}]}]
+    snap = layout_engine.snapshot_layout(spreads)
+    restored = layout_engine.restore_layout(snap)
+    assert restored == spreads
+    # Mutation of the original must not affect the restored copy.
+    spreads[0]["placements"][0]["photo_id"] = "changed"
+    assert restored[0]["placements"][0]["photo_id"] == "p1"
+
+
+def check_layout_engine_advanced_build():
+    templates = [{"name": "T", "path": "/tmp/t.psd"}]
+    photos = [
+        {"id": f"p{i}", "path": f"/tmp/p{i}.jpg", "width": 6000, "height": 4000, "orientation": "landscape", "aspect": 1.5}
+        for i in range(5)
+    ]
+    result = layout_engine.build_advanced_spreads(
+        templates, photos, slot_detector_fn=lambda _p: [[0, 0, 2700, 1800], [2700, 0, 2700, 1800]], spread_count=1
+    )
+    assert "spreads" in result and "conflicts" in result and "backup" in result
+    assert result["resolved"] is True
+    placed = [p["photo_id"] for spread in result["spreads"] for p in spread["placements"]]
+    assert set(placed) == {"p0", "p1", "p2", "p3", "p4"}, placed  # zero-drop: every photo placed
+
+
+def check_layout_engine_resolve_conflict():
+    photos = [
+        {"id": "p1", "path": "/tmp/p1.jpg", "width": 6000, "height": 4000, "orientation": "landscape", "aspect": 1.5},
+        {"id": "p2", "path": "/tmp/p2.jpg", "width": 4000, "height": 6000, "orientation": "portrait", "aspect": 0.667},
+    ]
+    # p1 (landscape) is in a portrait slot; p2 (portrait) is unused -> swap fixes it.
+    spreads = [
+        {
+            "template_path": "/tmp/t.psd",
+            "placements": [
+                {"slot_index": 0, "photo_id": "p1", "photo_path": "/tmp/p1.jpg", "box": [0, 0, 1350, 1800]},
+            ],
+        }
+    ]
+    repaired, remaining = layout_engine.resolve_conflicts(spreads, photos)
+    assert len(remaining) == 0, remaining
+    assert repaired[0]["placements"][0]["photo_id"] == "p2"
+
+
 if __name__ == "__main__":
     check("no PySide6 at import", check_no_pyside)
     check("template_loader", check_template_loader)
@@ -480,4 +554,9 @@ if __name__ == "__main__":
     check("auto_album matching", check_auto_album_matching)
     check("auto_album batch selection", check_auto_album_batch_selection)
     check("auto_album PSD-first", check_auto_album_psd_first)
+    check("layout_engine fallback slots", check_layout_engine_fallback_slots)
+    check("layout_engine conflict analysis", check_layout_engine_conflict_analysis)
+    check("layout_engine snapshot restore", check_layout_engine_snapshot_restore)
+    check("layout_engine advanced build", check_layout_engine_advanced_build)
+    check("layout_engine resolve conflict", check_layout_engine_resolve_conflict)
     print("ALL_CORE_SMOKE_TESTS_PASSED")

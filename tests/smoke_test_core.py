@@ -10,11 +10,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.core import (  # noqa: E402
     auto_album,
-<<<<<<< HEAD
-    decoration_system,
-=======
     color_management,
->>>>>>> origin/main
+    decoration_system,
     exporter,
     layout_engine,
     photo_enhancement,
@@ -1496,7 +1493,10 @@ if __name__ == "__main__":
     check("auto_album matching", check_auto_album_matching)
     check("auto_album batch selection", check_auto_album_batch_selection)
     check("auto_album PSD-first", check_auto_album_psd_first)
-<<<<<<< HEAD
+    check("auto_album template rotation", check_template_rotation)
+    check("all mode fills JPG/PNG", check_all_mode_fills_jpg_png)
+    check("auto_album template modes", check_template_modes)
+    check("unplaced photos copy", check_unplaced_photos_copy)
     check("layout_engine fallback slots", check_layout_engine_fallback_slots)
     check("layout_engine conflict analysis", check_layout_engine_conflict_analysis)
     check("layout_engine snapshot restore", check_layout_engine_snapshot_restore)
@@ -1525,10 +1525,4 @@ if __name__ == "__main__":
     check("decoration box validation", check_decoration_box_validation)
     check("decoration library", check_decoration_library)
     check("builtin library", check_builtin_library)
-=======
-    check("auto_album template rotation", check_template_rotation)
-    check("all mode fills JPG/PNG", check_all_mode_fills_jpg_png)
-    check("auto_album template modes", check_template_modes)
-    check("unplaced photos copy", check_unplaced_photos_copy)
->>>>>>> origin/main
     print("ALL_CORE_SMOKE_TESTS_PASSED")

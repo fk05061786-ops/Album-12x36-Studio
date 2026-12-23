@@ -40,15 +40,15 @@ def ensure_project_shape(project: dict[str, Any] | None) -> dict[str, Any]:
         if not isinstance(spread, dict):
             normalized.append({"template_path": "", "placements": []})
             continue
-        placements = spread.get("placements")
+        item = dict(spread)
+        placements = item.get("placements")
         if not isinstance(placements, list):
             placements = []
-        normalized.append(
-            {
-                "template_path": str(spread.get("template_path") or ""),
-                "placements": [dict(p) for p in placements if isinstance(p, dict)],
-            }
-        )
+        # Keep every other spread key (slots, decorations, auto_build, ...):
+        # normalization must never drop persisted layout or placement data.
+        item["template_path"] = str(item.get("template_path") or "")
+        item["placements"] = [dict(p) for p in placements if isinstance(p, dict)]
+        normalized.append(item)
     data["spreads"] = normalized
     meta = data.get("meta")
     if not isinstance(meta, dict):

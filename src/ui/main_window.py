@@ -1,13 +1,26 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import math
 import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QIcon, QKeySequence, QPixmap, QUndoStack
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtGui import (
+    QAction,
+    QActionGroup,
+    QColor,
+    QDesktopServices,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPixmap,
+    QUndoCommand,
+    QUndoStack,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -30,6 +43,7 @@ from PySide6.QtWidgets import (
     QProgressDialog,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QSplitter,
     QToolBar,
@@ -46,8 +60,32 @@ from src.core.auto_album import (
     build_album_spreads,
     plan_sheet_count,
 )
+from src.core.decoration_system import (
+    Decoration,
+    builtin_library as builtin_decoration_library,
+    validate_decoration_box,
+)
 from src.core.exporter import export_project_sheets, render_12x36_sheet
+from src.core.export_presets import (
+    PRESETS as EXPORT_PRESETS,
+    get_preset as get_export_preset,
+    plan_export,
+    validate_export_settings,
+)
+from src.core.photo_enhancement import (
+    PRESETS as ENHANCEMENT_PRESETS,
+    EnhanceMode,
+    Enhancement,
+    enhance_photo,
+)
 from src.core.photo_manager import copy_unplaced_photos, scan_photos
+from src.core.preview3d import compute_page_turn, preview_sequence, spread_frame
+from src.core.project_manager import (
+    ensure_project_shape,
+    load_project_safe,
+    save_project_safe,
+    touch_project,
+)
 from src.core.project_validator import format_validation_summary, validate_project
 from src.core.recovery import (
     clear_recovery_files,
@@ -61,9 +99,11 @@ from src.core.slot_overrides import (
     load_slot_override,
     validate_slots,
 )
+from src.core.template_library import TemplateEntry, TemplateLibrary
 from src.core.template_loader import scan_templates, template_preview
 from src.ui.canvas_view import CanvasView
 from src.ui.theme import apply_theme
+from src.ui.ui_state import clamp_index, next_index, prev_index, summarize_selection
 from src.ui.undo_commands import (
     InsertSheetCommand,
     MoveSheetCommand,
@@ -73,14 +113,12 @@ from src.ui.undo_commands import (
     SlotLayoutCommand,
     SlotOverrideCommand,
 )
+from src.utils.fs_ops import atomic_write_text, ensure_dir, file_fingerprint
 from src.utils.preferences import load_preferences, save_preferences
 from src.utils.project_io import (
     create_new_project,
     get_spread_slots,
-    load_project,
-    save_project,
     set_spread_slots,
-    validate_missing_paths,
 )
 
 logger = logging.getLogger(__name__)
@@ -109,7 +147,7 @@ class MainWindow(QMainWindow):
                 self.setWindowIcon(icon)
 
         self.prefs = load_preferences()
-        self.project = create_new_project()
+        self.project = ensure_project_shape(create_new_project())
         self.templates: list[dict] = []
         self.photos: list[dict] = []
         self.current_spread = 0
@@ -121,6 +159,13 @@ class MainWindow(QMainWindow):
         self._force_dirty = False
         self._autosave_interval_ms = AUTOSAVE_INTERVAL_MS
         self.undo_stack = QUndoStack(self)
+        # Template catalog (favorites/tags) persists between runs.
+        self._template_library_path = Path.home() / ".album12x36_template_library.json"
+        self.template_library = self._load_template_library()
+        self._selected_template_path = ""
+        self._decoration_library = builtin_decoration_library()
+        # Downscaled enhanced previews are cached; project files keep originals.
+        self._enhancement_cache_dir = Path.home() / ".album12x36_cache" / "enhance"
 
         self._build_actions()
         self._build_ui()
@@ -229,6 +274,11 @@ class MainWindow(QMainWindow):
         self.action_print_guides.setChecked(False)
         self.action_print_guides.triggered.connect(self._toggle_print_guides)
         self.menu_view.addAction(self.action_print_guides)
+        self.menu_view.addSeparator()
+        self.action_preview3d = QAction("3D Album Preview...", self)
+        self.action_preview3d.setShortcut(QKeySequence("Ctrl+3"))
+        self.action_preview3d.triggered.connect(self.show_3d_preview)
+        self.menu_view.addAction(self.action_preview3d)
 
         # Extra shortcuts.
         self._action_clear_slot = QAction("Clear Slot", self)
@@ -259,10 +309,16 @@ class MainWindow(QMainWindow):
         self.template_search.setPlaceholderText("Search templates...")
         self.template_search.textChanged.connect(self._refresh_template_list)
         self.template_filter = QComboBox()
-        self.template_filter.addItems(["All", "PSD", "PNG", "12x36"])
+        self.template_filter.addItems(["All", "PSD", "PNG", "12x36", "Favorites"])
         self.template_filter.currentTextChanged.connect(self._refresh_template_list)
+        self.favorite_btn = QPushButton("★")
+        self.favorite_btn.setCheckable(True)
+        self.favorite_btn.setFixedWidth(32)
+        self.favorite_btn.setToolTip("Mark the selected template as a favorite")
+        self.favorite_btn.toggled.connect(self._on_favorite_toggled)
         filter_row.addWidget(self.template_search, 1)
         filter_row.addWidget(self.template_filter)
+        filter_row.addWidget(self.favorite_btn)
         left_layout.addLayout(filter_row)
 
         self.template_list = QListWidget()
@@ -276,6 +332,26 @@ class MainWindow(QMainWindow):
         self.template_list.setWordWrap(True)
         self.template_list.itemClicked.connect(self._on_template_selected)
         left_layout.addWidget(self.template_list, 1)
+
+        decoration_group = QGroupBox("Decorations")
+        decoration_layout = QVBoxLayout(decoration_group)
+        decoration_layout.setSpacing(6)
+        decoration_row = QHBoxLayout()
+        decoration_row.setSpacing(6)
+        self.decoration_combo = QComboBox()
+        self.decoration_combo.addItems(self._decoration_library.list_names())
+        self.add_decoration_btn = QPushButton("Add")
+        self.add_decoration_btn.clicked.connect(self.add_decoration)
+        self.remove_decoration_btn = QPushButton("Remove")
+        self.remove_decoration_btn.clicked.connect(self.remove_decoration)
+        decoration_row.addWidget(self.decoration_combo, 1)
+        decoration_row.addWidget(self.add_decoration_btn)
+        decoration_row.addWidget(self.remove_decoration_btn)
+        decoration_layout.addLayout(decoration_row)
+        self.decoration_list = QListWidget()
+        self.decoration_list.setMaximumHeight(84)
+        decoration_layout.addWidget(self.decoration_list)
+        left_layout.addWidget(decoration_group)
 
         # Center: canvas + spreads
         center = QWidget()
@@ -500,6 +576,31 @@ class MainWindow(QMainWindow):
         for b in (self.smart_crop_btn, self.rotate90_btn, self.reset_btn, self.clear_btn):
             btn_row.addWidget(b)
         insp.addLayout(btn_row, 7, 0, 1, 4)
+
+        insp.addWidget(QLabel("Enhance"), 8, 0)
+        self.enhance_mode_combo = QComboBox()
+        for mode in EnhanceMode:
+            self.enhance_mode_combo.addItem(mode.value.replace("_", " ").title(), mode.value)
+        self.enhance_mode_combo.currentIndexChanged.connect(self._on_enhance_mode_changed)
+        insp.addWidget(self.enhance_mode_combo, 8, 1, 1, 3)
+
+        self.enhancement_spins: dict[str, QDoubleSpinBox] = {}
+        enhance_layout = (
+            ("brightness", "Bright", 9, 0),
+            ("contrast", "Contrast", 9, 2),
+            ("saturation", "Saturation", 10, 0),
+            ("sharpness", "Sharp", 10, 2),
+        )
+        for key, label, row, column in enhance_layout:
+            spin = QDoubleSpinBox()
+            spin.setRange(0.0, 4.0)
+            spin.setSingleStep(0.05)
+            spin.setDecimals(2)
+            spin.setValue(1.0)
+            spin.valueChanged.connect(self._on_enhance_factor_changed)
+            self.enhancement_spins[key] = spin
+            insp.addWidget(QLabel(label), row, column)
+            insp.addWidget(spin, row, column + 1)
         right_layout.addWidget(inspector)
 
         for pane, stretch in ((left, 2), (center, 5), (right, 2)):
@@ -586,6 +687,85 @@ class MainWindow(QMainWindow):
             save_preferences(self.prefs)
             self.load_templates(path)
 
+    # ---------- Template catalog ----------
+
+    def _load_template_library(self) -> TemplateLibrary:
+        library = TemplateLibrary()
+        path = self._template_library_path
+        if not path.is_file():
+            return library
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return TemplateLibrary.from_dict(data)
+        except Exception as exc:
+            logger.warning("Could not read template library %s: %s", path, exc)
+        return library
+
+    def _persist_template_library(self) -> None:
+        try:
+            ensure_dir(self._template_library_path.parent)
+            atomic_write_text(
+                self._template_library_path,
+                json.dumps(self.template_library.to_dict(), ensure_ascii=False, indent=2),
+            )
+        except Exception as exc:
+            logger.warning("Could not save template library: %s", exc)
+
+    def _template_library_entry(self, item: dict) -> TemplateEntry:
+        """Get/create the catalog entry for a scanned template, keeping annotations."""
+        path = str(item.get("path") or "")
+        entry = self.template_library.get(path)
+        if entry is None:
+            entry = TemplateEntry(
+                name=str(item.get("name") or Path(path).name),
+                path=path,
+                format=str(item.get("format") or Path(path).suffix.lstrip(".")).lower(),
+                width=item.get("width"),
+                height=item.get("height"),
+                is_12x36=bool(item.get("is_12x36")),
+                thumbnail=str(item.get("thumbnail") or "") or None,
+                error=item.get("error"),
+                psd_warnings=list(item.get("psd_warnings") or []),
+            )
+            self.template_library.add(entry)
+            return entry
+        # Refresh scan-derived fields without losing favorite/category/tags.
+        entry.name = str(item.get("name") or entry.name)
+        entry.format = str(item.get("format") or entry.format or "").lower()
+        entry.width = item.get("width", entry.width)
+        entry.height = item.get("height", entry.height)
+        entry.is_12x36 = bool(item.get("is_12x36", entry.is_12x36))
+        entry.thumbnail = str(item.get("thumbnail") or "") or entry.thumbnail
+        entry.error = item.get("error")
+        entry.psd_warnings = list(item.get("psd_warnings") or [])
+        return entry
+
+    def _sync_favorite_button(self) -> None:
+        path = self._selected_template_path
+        entry = self.template_library.get(path) if path else None
+        previous = self.favorite_btn.blockSignals(True)
+        try:
+            self.favorite_btn.setChecked(bool(entry and entry.favorite))
+        finally:
+            self.favorite_btn.blockSignals(previous)
+
+    def _on_favorite_toggled(self, checked: bool) -> None:
+        path = self._selected_template_path
+        if not path:
+            return
+        if self.template_library.get(path) is None:
+            item = next(
+                (t for t in self.templates if str(Path(str(t.get("path") or ""))) == str(Path(path))),
+                None,
+            )
+            if item is None:
+                return
+            self._template_library_entry(item)
+        self.template_library.set_favorite(path, bool(checked))
+        self._persist_template_library()
+        self._refresh_template_list()
+
     def load_templates(self, folder: str) -> None:
         try:
             # Show every supported file; non-12x36 templates are marked in the list
@@ -597,6 +777,10 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Template scan failed: {exc}", 8000)
             QMessageBox.critical(self, "Template Scan Failed", f"Could not read templates from:\n{folder}\n\n{exc}")
             return
+        # Merge into the persistent catalog so favorites/tags survive rescans.
+        for item in self.templates:
+            self._template_library_entry(item)
+        self._persist_template_library()
         self._refresh_template_list()
         bad = [t for t in self.templates if t.get("error")]
         ready = sum(1 for t in self.templates if t.get("is_12x36"))
@@ -606,21 +790,42 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(msg, 5000)
 
     def _filtered_templates(self) -> list[dict]:
-        query = (self.template_search.text() or "").strip().lower()
+        query = (self.template_search.text() or "").strip()
         mode = (self.template_filter.currentText() or "All").upper()
+        has_catalog = len(self.template_library) > 0
+        favorite_paths = (
+            {str(Path(entry.path)) for entry in self.template_library.favorites()}
+            if has_catalog
+            else set()
+        )
+        # Library search covers name/path/tags/category; fall back to the old
+        # substring match when no catalog is loaded.
+        matched_paths = (
+            {str(Path(entry.path)) for entry in self.template_library.search(query)}
+            if query and has_catalog
+            else None
+        )
         out = []
         for item in self.templates:
             path = str(item.get("path") or "")
             name = str(item.get("name") or Path(path).name)
             fmt = str(item.get("format") or Path(path).suffix.lstrip(".")).lower()
+            key = str(Path(path))
             if mode == "PSD" and fmt != "psd":
                 continue
             if mode == "PNG" and fmt != "png":
                 continue
             if mode == "12X36" and not item.get("is_12x36"):
                 continue
-            if query and query not in name.lower() and query not in Path(path).name.lower():
+            if mode == "FAVORITES" and key not in favorite_paths:
                 continue
+            if query:
+                in_library = self.template_library.get(path) is not None
+                if matched_paths is not None and in_library:
+                    if key not in matched_paths:
+                        continue
+                elif query.lower() not in name.lower() and query.lower() not in Path(path).name.lower():
+                    continue
             out.append(item)
         return out
 
@@ -643,17 +848,28 @@ class MainWindow(QMainWindow):
                 tip += "\n12x36 ready"
             else:
                 tip += "\nNot 12x36 - will be scaled to 10800x3600 on export"
+            entry = self.template_library.get(path)
+            if entry is not None:
+                if entry.favorite:
+                    tip += "\n★ Favorite"
+                if entry.category and entry.category != "uncategorized":
+                    tip += f"\nCategory: {entry.category}"
+                if entry.tags:
+                    tip += "\nTags: " + ", ".join(entry.tags)
             if err:
                 list_item.setText(f"⚠ {name}")
                 tip += f"\nWarning: {err}"
             list_item.setToolTip(tip)
             self.template_list.addItem(list_item)
+        self._sync_favorite_button()
 
     def _on_template_selected(self, item: QListWidgetItem) -> None:
         data = item.data(Qt.ItemDataRole.UserRole) or {}
         path = str(data.get("path") or "")
         if not path:
             return
+        self._selected_template_path = path
+        self._sync_favorite_button()
         self._sync_spread_template(path)
         self.canvas.set_template(path)
         # Never invent a preset grid: when detection finds nothing, show the art only.
@@ -883,8 +1099,9 @@ class MainWindow(QMainWindow):
 
     def _select_spread(self, index: int) -> None:
         spreads = self.project.get("spreads", []) or []
-        if index < 0 or index >= len(spreads):
+        if not spreads:
             return
+        index = clamp_index(index, len(spreads))
         self.current_spread = index
         spread = spreads[index] or {}
         template_path = str(spread.get("template_path") or "")
@@ -902,6 +1119,7 @@ class MainWindow(QMainWindow):
         self.canvas.select_slot(-1)
         self._last_slot_boxes = self.canvas.slot_boxes()
         self._sync_inspector()
+        self._refresh_decoration_list()
 
     def _restore_canvas_placements(self) -> None:
         spread = self._ensure_spread()
@@ -918,9 +1136,113 @@ class MainWindow(QMainWindow):
                     if list(placement.get("box") or []) != current_box:
                         placement["box"] = current_box
                         changed = True
-                self.canvas.set_photo_in_slot(slot_index, photo_path, placement)
+                self._refresh_canvas_slot(slot_index, placement)
         if changed:
             self._sync_spread_placements(list(spread.get("placements") or []))
+
+    # ---------- Photo enhancement ----------
+
+    def _enhanced_preview_path(self, photo_path: str, enhancement) -> str:
+        """Return a cached enhanced preview path, or the original on any failure."""
+        if not isinstance(enhancement, dict) or not enhancement:
+            return photo_path
+        data = Enhancement.from_dict(enhancement)
+        is_identity = str(data.mode) == EnhanceMode.NONE.value and all(
+            float(factor) == 1.0
+            for factor in (data.brightness, data.contrast, data.saturation, data.sharpness)
+        )
+        if is_identity:
+            return photo_path
+        fingerprint = file_fingerprint(photo_path)
+        if not fingerprint.get("exists"):
+            return photo_path
+        key = hashlib.sha1(
+            (
+                f"{Path(photo_path).resolve()}|{fingerprint.get('size')}|"
+                f"{fingerprint.get('mtime_ns')}|{json.dumps(data.to_dict(), sort_keys=True)}"
+            ).encode("utf-8")
+        ).hexdigest()
+        cached = self._enhancement_cache_dir / f"{key}.png"
+        if cached.is_file():
+            return str(cached)
+        image = enhance_photo(photo_path, data)
+        if image is None:
+            return photo_path
+        try:
+            # Canvas only needs a preview; the exporter enhances at full resolution.
+            image.thumbnail((2400, 2400))
+            ensure_dir(self._enhancement_cache_dir)
+            temp = cached.with_name(cached.name + ".tmp")
+            image.save(temp, "PNG")
+            temp.replace(cached)
+        except Exception as exc:
+            logger.warning("Could not cache enhanced preview for %s: %s", photo_path, exc)
+            return photo_path
+        finally:
+            try:
+                image.close()
+            except Exception:
+                pass
+        return str(cached)
+
+    def _refresh_canvas_slot(self, slot_index: int, placement: dict) -> None:
+        data = placement or {}
+        photo_path = str(data.get("photo_path") or data.get("path") or "")
+        if not photo_path:
+            self.canvas.clear_slot_photo(slot_index)
+            return
+        source = self._enhanced_preview_path(photo_path, data.get("enhancement"))
+        self.canvas.set_photo_in_slot(slot_index, source, data)
+
+    # ---------- Decorations ----------
+
+    def _spread_decorations(self) -> list[dict]:
+        decorations = self._ensure_spread().get("decorations")
+        if not isinstance(decorations, list):
+            return []
+        return [d for d in decorations if isinstance(d, dict)]
+
+    def _refresh_decoration_list(self) -> None:
+        self.decoration_list.clear()
+        for index, decoration in enumerate(self._spread_decorations(), start=1):
+            kind = str(decoration.get("decoration_type") or "decoration")
+            asset = str(decoration.get("asset_path") or "")
+            label = f"{index}. {kind}"
+            if asset:
+                label += f" - {Path(asset).name}"
+            self.decoration_list.addItem(label)
+
+    def add_decoration(self) -> None:
+        name = self.decoration_combo.currentText()
+        template = self._decoration_library.get(name)
+        if template is None:
+            return
+        decoration = Decoration.from_dict(template.to_dict())
+        box = validate_decoration_box(decoration.box)
+        if box is None:
+            self.statusBar().showMessage("Decoration box is too small to place", 3000)
+            return
+        decoration.box = box
+        decorations = [dict(d) for d in self._spread_decorations()]
+        decoration.z_order = max([int(d.get("z_order", 0) or 0) for d in decorations] + [0]) + 1
+        before = json.loads(json.dumps(decorations))
+        decorations.append(decoration.to_dict())
+        self.undo_stack.push(
+            DecorationsCommand(self, self.current_spread, before, decorations, f"Add decoration {name}")
+        )
+        self.statusBar().showMessage(f"Decoration added: {name}", 3000)
+
+    def remove_decoration(self) -> None:
+        row = self.decoration_list.currentRow()
+        decorations = [dict(d) for d in self._spread_decorations()]
+        if row < 0 or row >= len(decorations):
+            return
+        before = json.loads(json.dumps(decorations))
+        after = decorations[:row] + decorations[row + 1 :]
+        self.undo_stack.push(
+            DecorationsCommand(self, self.current_spread, before, after, "Remove decoration")
+        )
+        self.statusBar().showMessage("Decoration removed", 3000)
 
     def add_sheet(self) -> None:
         index = len(self.project.get("spreads") or [])
@@ -945,14 +1267,15 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("Sheet deleted", 2000)
 
     def move_sheet_left(self) -> None:
-        if self.current_spread > 0:
-            self.undo_stack.push(MoveSheetCommand(self, self.current_spread, self.current_spread - 1))
+        target = prev_index(self.current_spread, len(self.project.get("spreads") or []))
+        if target != self.current_spread:
+            self.undo_stack.push(MoveSheetCommand(self, self.current_spread, target))
             self.statusBar().showMessage("Sheet moved", 2000)
 
     def move_sheet_right(self) -> None:
-        spreads = self.project.get("spreads") or []
-        if self.current_spread < len(spreads) - 1:
-            self.undo_stack.push(MoveSheetCommand(self, self.current_spread, self.current_spread + 1))
+        target = next_index(self.current_spread, len(self.project.get("spreads") or []))
+        if target != self.current_spread:
+            self.undo_stack.push(MoveSheetCommand(self, self.current_spread, target))
             self.statusBar().showMessage("Sheet moved", 2000)
 
     # ---------- Undo / redo helpers ----------
@@ -960,10 +1283,7 @@ class MainWindow(QMainWindow):
     def _refresh_after_command(self, spread_index: int, keep_slot: int | None = None) -> None:
         """Clamp the spread index and refresh every dependent widget."""
         spreads = self.project.get("spreads") or []
-        if spreads:
-            self.current_spread = max(0, min(int(spread_index), len(spreads) - 1))
-        else:
-            self.current_spread = 0
+        self.current_spread = clamp_index(int(spread_index), len(spreads))
         self._refresh_spread_strip()
         self._select_spread(self.current_spread)
         if keep_slot is not None and 0 <= keep_slot < self.canvas.slot_count():
@@ -993,7 +1313,7 @@ class MainWindow(QMainWindow):
         if placement is None:
             self.canvas.clear_slot_photo(slot_index)
         else:
-            self.canvas.refresh_slot_from_placement(slot_index, placement)
+            self._refresh_canvas_slot(slot_index, placement)
         self._refresh_photo_list()
         self._sync_inspector()
 
@@ -1301,9 +1621,17 @@ class MainWindow(QMainWindow):
         p = self._current_placement()
         has_slot = 0 <= self.selected_slot < self.canvas.slot_count()
         has_photo = p is not None and bool(p.get("photo_path"))
-        self.slot_label.setText(
-            f"Slot {self.selected_slot + 1} selected" if has_slot else "No slot selected"
+        summary = summarize_selection(
+            self._ensure_spread(), self.selected_slot if has_slot else None
         )
+        if has_slot:
+            label = f"Slot {self.selected_slot + 1} selected"
+            photo_name = Path(str(summary.get("selected_photo") or "")).name
+            if photo_name:
+                label += f" - {photo_name}"
+        else:
+            label = "No slot selected"
+        self.slot_label.setText(label)
         for w in (
             self.smart_crop_btn,
             self.zoom_spin,
@@ -1313,20 +1641,65 @@ class MainWindow(QMainWindow):
             self.rotate90_btn,
             self.reset_btn,
             self.clear_btn,
+            self.enhance_mode_combo,
+            *self.enhancement_spins.values(),
         ):
             w.setEnabled(has_photo)
 
         # block signals while populating
-        widgets = (self.zoom_spin, self.pan_x_spin, self.pan_y_spin, self.rotate_spin)
+        widgets = (
+            self.zoom_spin,
+            self.pan_x_spin,
+            self.pan_y_spin,
+            self.rotate_spin,
+            self.enhance_mode_combo,
+            *self.enhancement_spins.values(),
+        )
         for w in widgets:
             w.blockSignals(True)
         self.zoom_spin.setValue(float((p or {}).get("zoom", 1.0) or 1.0))
         self.pan_x_spin.setValue(int(float((p or {}).get("pan_x", 0.0) or 0.0)))
         self.pan_y_spin.setValue(int(float((p or {}).get("pan_y", 0.0) or 0.0)))
         self.rotate_spin.setValue(int(float((p or {}).get("rotation", 0.0) or 0.0)))
+        enhancement = Enhancement.from_dict((p or {}).get("enhancement") or {})
+        mode_index = self.enhance_mode_combo.findData(str(enhancement.mode))
+        self.enhance_mode_combo.setCurrentIndex(mode_index if mode_index >= 0 else 0)
+        for key, spin in self.enhancement_spins.items():
+            spin.setValue(float(getattr(enhancement, key)))
         for w in widgets:
             w.blockSignals(False)
         self._sync_slot_spins()
+
+    def _on_enhance_mode_changed(self) -> None:
+        mode = str(self.enhance_mode_combo.currentData() or EnhanceMode.NONE.value)
+        try:
+            preset = ENHANCEMENT_PRESETS.get(EnhanceMode(mode))
+        except ValueError:
+            preset = None
+        if preset:
+            for key, spin in self.enhancement_spins.items():
+                spin.blockSignals(True)
+                spin.setValue(float(preset.get(key, 1.0)))
+                spin.blockSignals(False)
+        self._apply_inspector_changes()
+
+    def _on_enhance_factor_changed(self) -> None:
+        # Hand-edited factors no longer match the preset: switch to Custom.
+        mode = str(self.enhance_mode_combo.currentData() or "")
+        if mode not in (EnhanceMode.CUSTOM.value, EnhanceMode.NONE.value):
+            index = self.enhance_mode_combo.findData(EnhanceMode.CUSTOM.value)
+            if index >= 0:
+                self.enhance_mode_combo.blockSignals(True)
+                self.enhance_mode_combo.setCurrentIndex(index)
+                self.enhance_mode_combo.blockSignals(False)
+        self._apply_inspector_changes()
+
+    def _collect_enhancement(self) -> dict | None:
+        mode = str(self.enhance_mode_combo.currentData() or EnhanceMode.NONE.value)
+        values = {key: float(spin.value()) for key, spin in self.enhancement_spins.items()}
+        if mode == EnhanceMode.NONE.value and all(value == 1.0 for value in values.values()):
+            return None
+        return Enhancement(mode=mode, **values).to_dict()
 
     def _apply_inspector_changes(self) -> None:
         self._commit_inspector_changes(mergeable=True)
@@ -1343,6 +1716,11 @@ class MainWindow(QMainWindow):
         updated["pan_y"] = float(self.pan_y_spin.value())
         updated["rotation"] = float(self.rotate_spin.value())
         updated["box"] = self._slot_box(self.selected_slot)
+        enhancement = self._collect_enhancement()
+        if enhancement is None:
+            updated.pop("enhancement", None)
+        else:
+            updated["enhancement"] = enhancement
         if updated == current:
             return
         self._apply_placement_state(self.current_spread, self.selected_slot, updated)
@@ -1610,7 +1988,7 @@ class MainWindow(QMainWindow):
     # ---------- Project actions ----------
 
     def new_project(self) -> None:
-        self.project = create_new_project()
+        self.project = ensure_project_shape(create_new_project())
         self.current_spread = 0
         self.selected_slot = -1
         self._last_slot_boxes = None
@@ -1634,15 +2012,16 @@ class MainWindow(QMainWindow):
             self._refresh_recent_menu()
             return
         try:
-            self.project = load_project(path)
+            self.project, missing = load_project_safe(path)
         except Exception as exc:
             QMessageBox.critical(self, "Open Project Failed", str(exc))
             return
+        # Keep the file path even for older projects that never stored it.
+        self.project.setdefault("project_path", path)
         self.current_spread = 0
         self.selected_slot = -1
         self._last_slot_boxes = None
         self.undo_stack.clear()
-        missing = validate_missing_paths(self.project)
         self._refresh_spread_strip()
         self._select_spread(0)
         self._refresh_photo_list()
@@ -1703,9 +2082,12 @@ class MainWindow(QMainWindow):
         if not path:
             return
         previous_path = self.project.get("project_path")
+        # touch_project keeps every spread key (slots, decorations) while
+        # stamping updated_at; save_project_safe backs up the previous file.
+        self.project = touch_project(self.project)
         self.project["project_path"] = path
         try:
-            save_project(self.project, path)
+            saved = save_project_safe(self.project, path, make_backup=True)
         except Exception as exc:
             if previous_path:
                 self.project["project_path"] = previous_path
@@ -1717,7 +2099,13 @@ class MainWindow(QMainWindow):
         # A saved project no longer needs a recovery prompt.
         clear_recovery_files()
         self._record_recent_project(path)
-        self.statusBar().showMessage(f"Saved {Path(path).name}", 4000)
+        fingerprint = file_fingerprint(saved)
+        size_note = (
+            f" ({int(fingerprint.get('size', 0)) // 1024} KB)"
+            if fingerprint.get("exists")
+            else ""
+        )
+        self.statusBar().showMessage(f"Saved {Path(path).name}{size_note}", 4000)
 
     # ---------- Export / build ----------
 
@@ -1779,16 +2167,39 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Exported {result}", 5000)
         self._offer_open_folder(Path(path).parent)
 
-    def _prompt_export_options(self) -> tuple[str, str] | None:
-        """Compact dialog for export format and client name; None when cancelled."""
+    def _prompt_export_options(self) -> tuple[str, str, str] | None:
+        """Dialog for export format, preset and client name; None when cancelled."""
         dialog = QDialog(self)
         dialog.setWindowTitle("Export All Sheets")
         layout = QFormLayout(dialog)
         format_combo = QComboBox()
         format_combo.addItems(["JPEG", "PNG", "TIFF", "Multi-page PDF"])
+        preset_combo = QComboBox()
+        for preset_name, preset in EXPORT_PRESETS.items():
+            preset_combo.addItem(
+                f"{preset_name.replace('_', ' ').title()} ({preset.dpi} DPI, Q{preset.quality})",
+                preset_name,
+            )
+        preset_info = QLabel()
         name_edit = QLineEdit(str(self.project.get("name") or "album"))
         name_edit.setPlaceholderText("Client / album name")
+
+        def update_preset_info() -> None:
+            preset = get_export_preset(str(preset_combo.currentData()))
+            validation = validate_export_settings(
+                preset.width_px, preset.height_px, preset.dpi, preset.quality
+            )
+            state = "ready" if validation.get("ok") else "; ".join(validation.get("errors") or [])
+            preset_info.setText(
+                f"{preset.width_px}x{preset.height_px}px @ {preset.dpi} DPI, "
+                f"quality {preset.quality} ({state})"
+            )
+
+        preset_combo.currentIndexChanged.connect(lambda _index=0: update_preset_info())
+        update_preset_info()
         layout.addRow("Format", format_combo)
+        layout.addRow("Preset", preset_combo)
+        layout.addRow("", preset_info)
         layout.addRow("Client name", name_edit)
         buttons = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
@@ -1799,7 +2210,11 @@ class MainWindow(QMainWindow):
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return None
         formats = ["jpeg", "png", "tiff", "pdf"]
-        return formats[format_combo.currentIndex()], name_edit.text().strip()
+        return (
+            formats[format_combo.currentIndex()],
+            name_edit.text().strip(),
+            str(preset_combo.currentData()),
+        )
 
     def export_all_sheets(self) -> None:
         report = validate_project(self.project.get("spreads") or [])
@@ -1809,7 +2224,16 @@ class MainWindow(QMainWindow):
         options = self._prompt_export_options()
         if options is None:
             return
-        export_format, client_name = options
+        export_format, client_name, preset_name = options
+        preset = get_export_preset(preset_name)
+        validation = validate_export_settings(
+            preset.width_px, preset.height_px, preset.dpi, preset.quality
+        )
+        if not validation.get("ok"):
+            QMessageBox.warning(
+                self, "Export Settings", "\n".join(validation.get("errors") or [])
+            )
+            return
         start = self.prefs.get("last_export_dir") or ""
         folder = QFileDialog.getExistingDirectory(self, "Export All Sheets", start)
         if not folder:
@@ -1818,7 +2242,10 @@ class MainWindow(QMainWindow):
         if not spreads:
             QMessageBox.information(self, "Export All Sheets", "No sheets to export.")
             return
-        progress = QProgressDialog("Exporting sheets...", "Cancel", 0, len(spreads), self)
+        ensure_dir(folder)
+        plan = plan_export(self.project, folder, preset_name)
+        planned = int(plan.get("count") or len(spreads))
+        progress = QProgressDialog("Exporting sheets...", "Cancel", 0, planned, self)
         progress.setWindowTitle("Export All Sheets")
         progress.setWindowModality(Qt.WindowModality.WindowModal)
         progress.setMinimumDuration(0)
@@ -1839,14 +2266,14 @@ class MainWindow(QMainWindow):
                 self.project,
                 folder,
                 progress_callback=on_progress,
-                quality=int(self.prefs.get("jpg_quality", 95)),
+                quality=int(preset.quality),
                 fmt=export_format,
                 client_name=client_name,
                 all_photo_paths=[
                     str(photo.get("path")) for photo in self.photos if photo.get("path")
                 ],
             )
-            progress.setValue(len(spreads))
+            progress.setValue(planned)
         except Exception as exc:
             progress.close()
             if str(exc) == "Export cancelled by user":
@@ -1858,7 +2285,9 @@ class MainWindow(QMainWindow):
         self.prefs["last_export_dir"] = folder
         save_preferences(self.prefs)
         self.statusBar().showMessage(
-            f"Exported {len(outputs)} validated {export_format.upper()} file(s) to {folder}", 6000
+            f"Exported {len(outputs)} validated {export_format.upper()} file(s) "
+            f"with preset {preset_name} to {folder}",
+            6000,
         )
         self._offer_open_folder(Path(folder))
 
@@ -1962,6 +2391,147 @@ class MainWindow(QMainWindow):
         else:
             self.auto_build_btn.setToolTip("")
         self.statusBar().showMessage(message, 12000)
+
+    # ---------- 3D preview ----------
+
+    def show_3d_preview(self) -> None:
+        spreads = [s for s in (self.project.get("spreads") or []) if isinstance(s, dict)]
+        if not spreads:
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("3D Album Preview")
+        dialog.resize(780, 440)
+        layout = QVBoxLayout(dialog)
+
+        controls = QHBoxLayout()
+        controls.addWidget(QLabel("Direction"))
+        direction = QComboBox()
+        direction.addItem("Next Page", "next")
+        direction.addItem("Previous Page", "prev")
+        controls.addWidget(direction)
+        progress = QSlider(Qt.Orientation.Horizontal)
+        progress.setRange(0, 100)
+        progress.setValue(0)
+        controls.addWidget(progress, 1)
+        layout.addLayout(controls)
+
+        preview = QLabel()
+        preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        preview.setMinimumHeight(280)
+        layout.addWidget(preview, 1)
+        info = QLabel()
+        info.setObjectName("mutedLabel")
+        info.setWordWrap(True)
+        layout.addWidget(info)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(dialog.reject)
+        layout.addWidget(buttons)
+
+        def render() -> None:
+            index = clamp_index(self.current_spread, len(spreads))
+            state = compute_page_turn(
+                index, len(spreads), progress.value() / 100.0, str(direction.currentData())
+            )
+            sequence = preview_sequence(self.project, 1200, 400)
+            frame = (
+                sequence[index]
+                if index < len(sequence)
+                else spread_frame(spreads[index], 1200, 400)
+            )
+            info.setText(
+                f"Sheet {index + 1}/{len(spreads)} | turn {state.progress:.0%} "
+                f"({state.direction}) | angle {state.angle_deg:.0f}° | "
+                f"sheet {frame['sheet_rect']['width']}x{frame['sheet_rect']['height']} px | "
+                f"{frame['placement_count']} placement(s) | "
+                f"{len(sequence)} preview frame(s)"
+            )
+            self._render_3d_preview(preview, frame, state)
+
+        progress.valueChanged.connect(render)
+        direction.currentIndexChanged.connect(render)
+        render()
+        dialog.exec()
+
+    def _render_3d_preview(self, label: QLabel, frame: dict, state) -> None:
+        width, height = 720, 300
+        pixmap = QPixmap(width, height)
+        pixmap.fill(Qt.GlobalColor.black)
+        painter = QPainter(pixmap)
+        try:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            rect = frame.get("sheet_rect") or {}
+            draw_w = float(rect.get("width", 900)) * (width / 1200.0)
+            draw_h = float(rect.get("height", 300)) * ((height - 20) / 400.0)
+            x = (width - draw_w) / 2.0
+            y = (height - draw_h) / 2.0
+            # Foreshorten the turning page to suggest rotation around the crease.
+            squash = max(0.15, abs(math.cos(math.radians(abs(float(state.angle_deg))))))
+            if state.direction == "next":
+                draw_w *= squash
+            elif state.direction == "prev":
+                x += draw_w * (1 - squash)
+                draw_w *= squash
+            painter.setBrush(QColor("#2b2b2b"))
+            painter.setPen(QColor("#888888"))
+            painter.drawRect(QRectF(x, y, draw_w, draw_h))
+            template_path = str(frame.get("template_path") or "")
+            if template_path and Path(template_path).exists():
+                try:
+                    thumb = QPixmap(template_preview(template_path))
+                    if not thumb.isNull():
+                        scaled = thumb.scaled(
+                            max(1, int(draw_w)),
+                            max(1, int(draw_h)),
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                        painter.drawPixmap(int(x), int(y), scaled)
+                except Exception as exc:
+                    logger.debug("3D preview thumbnail failed: %s", exc)
+            # Crease line down the center of the sheet.
+            painter.setPen(QColor("#ffcc66"))
+            center_x = x + draw_w / 2.0
+            painter.drawLine(int(center_x), int(y), int(center_x), int(y + draw_h))
+        finally:
+            painter.end()
+        label.setPixmap(pixmap)
+
+
+class DecorationsCommand(QUndoCommand):
+    """Undoable change to one spread's decoration list."""
+
+    def __init__(
+        self,
+        window: "MainWindow",
+        spread_index: int,
+        before: list[dict],
+        after: list[dict],
+        text: str,
+    ):
+        super().__init__(text)
+        self._window = window
+        self._spread_index = int(spread_index)
+        self._before = json.loads(json.dumps(before))
+        self._after = json.loads(json.dumps(after))
+
+    def _set(self, decorations: list[dict]) -> None:
+        spreads = self._window.project.get("spreads") or []
+        if not 0 <= self._spread_index < len(spreads):
+            return
+        spread = spreads[self._spread_index]
+        if decorations:
+            spread["decorations"] = json.loads(json.dumps(decorations))
+        else:
+            spread.pop("decorations", None)
+        if self._spread_index == self._window.current_spread:
+            self._window._refresh_decoration_list()
+        self._window._update_title()
+
+    def redo(self) -> None:
+        self._set(self._after)
+
+    def undo(self) -> None:
+        self._set(self._before)
 
 
 __all__ = ["MainWindow"]

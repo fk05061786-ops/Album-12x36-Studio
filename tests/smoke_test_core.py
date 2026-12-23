@@ -1,7 +1,12 @@
-"""Standalone headless smoke test for core modules (no GUI/external libs needed)."""
+"""Standalone headless smoke test for core modules (no GUI/external libs needed).
+
+The Qt checks at the end run offscreen when PySide6 is installed and are
+skipped otherwise, so the suite stays usable on Termux/headless machines.
+"""
 
 from __future__ import annotations
 
+import os
 import sys
 import tempfile
 from pathlib import Path
@@ -333,6 +338,45 @@ def check_foreground_fill_clearing():
     ImageDraw.Draw(partial).rectangle([50, 50, 99, 149], fill=(0, 0, 0, 255))
     kept = exporter._clear_flat_fills(partial, [[50, 50, 100, 100]], Image)
     assert kept.getpixel((75, 100))[3] == 255, kept.getpixel((75, 100))
+
+
+def check_exporter_applies_enhancement():
+    from PIL import Image, ImageOps
+
+    with tempfile.TemporaryDirectory() as td:
+        photo = Path(td) / "photo.png"
+        # Mid grey so a brightness change is measurable.
+        Image.new("RGB", (600, 600), (100, 100, 100)).save(photo)
+        box = [1000, 1000, 1000, 1000]
+        plain = exporter._render_spread(
+            {"template_path": "", "placements": [{"photo_path": str(photo), "box": box}]},
+            Image,
+            ImageOps,
+        )
+        enhanced = exporter._render_spread(
+            {
+                "template_path": "",
+                "placements": [
+                    {
+                        "photo_path": str(photo),
+                        "box": box,
+                        "enhancement": {
+                            "mode": "custom",
+                            "brightness": 1.6,
+                            "contrast": 1.0,
+                            "saturation": 1.0,
+                            "sharpness": 1.0,
+                        },
+                    }
+                ],
+            },
+            Image,
+            ImageOps,
+        )
+        plain_px = plain.getpixel((1500, 1500))
+        enhanced_px = enhanced.getpixel((1500, 1500))
+        # The photo is still rendered (not replaced by a slot marker) and is brighter.
+        assert enhanced_px[0] > plain_px[0] + 20, (plain_px, enhanced_px)
 
 
 def check_recovery():
@@ -1471,6 +1515,128 @@ def check_builtin_library():
     assert lib.get("gold_frame").box == [0, 0, 10800, 3600]
 
 
+def check_project_manager_preserves_spread_extras():
+    project = project_io.create_new_project("Preserve")
+    spread = project["spreads"][0]
+    spread["template_path"] = "t.psd"
+    spread["slots"] = [[0, 0, 100, 100], [100, 0, 100, 100]]
+    spread["decorations"] = [{"decoration_type": "sticker", "box": [0, 0, 10, 10]}]
+    spread["auto_build"] = {"slot_count": 2}
+    spread["placements"] = [
+        {"slot_index": 1, "photo_path": "b.jpg", "box": [100, 0, 100, 100]},
+        {"slot_index": 0, "photo_path": "a.jpg", "box": [0, 0, 100, 100]},
+    ]
+    shaped = project_manager.ensure_project_shape(project)
+    normalized = shaped["spreads"][0]
+    # Zero-drop: normalization keeps slots/decorations/auto_build.
+    assert normalized["slots"] == [[0, 0, 100, 100], [100, 0, 100, 100]]
+    assert normalized["decorations"][0]["decoration_type"] == "sticker"
+    assert normalized["auto_build"] == {"slot_count": 2}
+    # Serial order of placements is preserved exactly (never re-sorted).
+    assert [p["slot_index"] for p in normalized["placements"]] == [1, 0]
+    touched = project_manager.touch_project(shaped)
+    assert touched["spreads"][0]["slots"] == normalized["slots"]
+    assert [p["slot_index"] for p in touched["spreads"][0]["placements"]] == [1, 0]
+
+
+def check_main_window_wiring():
+    """Optional offscreen Qt check that MainWindow wires the new modules."""
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError:
+        print("SKIP main_window wiring (PySide6 not installed)")
+        return
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    keys = ("HOME", "USERPROFILE", "LOCALAPPDATA", "XDG_DATA_HOME")
+    previous = {key: os.environ.get(key) for key in keys}
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            # Keep preferences, template catalog, cache and recovery in temp.
+            for key in keys:
+                os.environ[key] = td
+            app = QApplication.instance() or QApplication([])
+            from src.ui.main_window import MainWindow
+
+            window = MainWindow()
+            try:
+                # ui_state clamps spread navigation instead of overshooting.
+                window._select_spread(99)
+                assert window.current_spread == 0
+
+                # template_library annotations persist through fs_ops.
+                tdir = Path(td) / "templates"
+                tdir.mkdir()
+                _make_test_png(tdir / "tpl.png", size=(120, 40))
+                window.templates = template_loader.scan_templates(
+                    str(tdir), recursive=True, only_12x36=False
+                )
+                for item in window.templates:
+                    window._template_library_entry(item)
+                assert len(window.template_library) == 1
+                template_path = window.templates[0]["path"]
+                window.template_library.set_favorite(template_path, True)
+                window._persist_template_library()
+                assert (Path(td) / ".album12x36_template_library.json").is_file()
+
+                # decoration_system edits live on the spread and are undoable.
+                window.decoration_combo.setCurrentText("date_text")
+                window.add_decoration()
+                assert len(window.project["spreads"][0]["decorations"]) == 1
+                window.decoration_list.setCurrentRow(0)
+                window.remove_decoration()
+                assert "decorations" not in window.project["spreads"][0]
+                window.undo_stack.undo()
+                assert len(window.project["spreads"][0]["decorations"]) == 1
+
+                # photo_enhancement controls produce a placement field.
+                window.enhance_mode_combo.setCurrentIndex(
+                    window.enhance_mode_combo.findData("vivid")
+                )
+                enhancement = window._collect_enhancement()
+                assert enhancement["mode"] == "vivid"
+
+                # Placement updates keep serial order and extra fields.
+                window.project["spreads"][0]["placements"] = [
+                    {"slot_index": 1, "photo_path": "b.jpg", "box": [100, 0, 100, 100]},
+                    {"slot_index": 0, "photo_path": "a.jpg", "box": [0, 0, 100, 100]},
+                ]
+                window._apply_placement_state(
+                    0,
+                    1,
+                    {
+                        "slot_index": 1,
+                        "photo_path": "b.jpg",
+                        "box": [100, 0, 100, 100],
+                        "enhancement": enhancement,
+                    },
+                )
+                placements = window.project["spreads"][0]["placements"]
+                assert [p["slot_index"] for p in placements] == [0, 1]
+                assert placements[1]["enhancement"]["mode"] == "vivid"
+
+                # export_presets validate the settings the export dialog uses.
+                preset = export_presets.get_preset("proof_150")
+                assert export_presets.validate_export_settings(
+                    preset.width_px, preset.height_px, preset.dpi, preset.quality
+                )["ok"]
+
+                # preview3d feeds the 3D preview dialog geometry.
+                frame = preview3d.spread_frame(window.project["spreads"][0])
+                assert frame["viewport"]["width"] > 0
+                turn = preview3d.compute_page_turn(0, 1, 0.5, "next")
+                assert turn.direction in ("next", "idle")
+            finally:
+                window.undo_stack.clear()
+                window.close()
+    finally:
+        for key, value in previous.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+
+
 if __name__ == "__main__":
     check("no PySide6 at import", check_no_pyside)
     check("template_loader", check_template_loader)
@@ -1484,6 +1650,7 @@ if __name__ == "__main__":
     check("recovery", check_recovery)
     check("exporter layer order", check_exporter_layer_order)
     check("foreground fill clearing", check_foreground_fill_clearing)
+    check("exporter applies enhancement", check_exporter_applies_enhancement)
     check("color_management", check_color_management)
     check("project_validator", check_project_validator)
     check("export formats", check_export_formats)
@@ -1525,4 +1692,6 @@ if __name__ == "__main__":
     check("decoration box validation", check_decoration_box_validation)
     check("decoration library", check_decoration_library)
     check("builtin library", check_builtin_library)
+    check("project_manager preserves spread extras", check_project_manager_preserves_spread_extras)
+    check("main_window wiring (offscreen)", check_main_window_wiring)
     print("ALL_CORE_SMOKE_TESTS_PASSED")

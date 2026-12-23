@@ -7,6 +7,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
+from src.core.photo_enhancement import apply_enhancement
 from src.core.photo_manager import open_photo
 
 SHEET_WIDTH_PX = 10800   # 36 inches * 300 DPI
@@ -398,8 +399,16 @@ def _render_spread(spread: dict, Image, ImageOps):
             continue
         try:
             with open_photo(photo_path) as img:
+                # Per-photo enhancement is stored on the placement; a failure
+                # here returns the original image and never drops the slot.
+                enhancement = item.get("enhancement")
+                enhanced = (
+                    apply_enhancement(img, enhancement)
+                    if isinstance(enhancement, dict)
+                    else img
+                )
                 fitted = _fit_placement(
-                    img,
+                    enhanced,
                     box,
                     item.get("zoom", 1.0),
                     item.get("pan_x", 0.0),

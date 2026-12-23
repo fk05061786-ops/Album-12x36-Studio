@@ -10,6 +10,9 @@ DEFAULT_PREFS: dict[str, Any] = {
     "last_export_dir": "",
     "theme_mode": "dark",
     "jpg_quality": 95,
+    "include_subfolders": False,
+    "template_selection_mode": "psd_only",
+    "recent_projects": [],
 }
 
 
@@ -42,6 +45,9 @@ def load_preferences(path: str | Path | None = None) -> dict[str, Any]:
     prefs["jpg_quality"] = max(70, min(100, q))
     for key in ("last_template_dir", "last_photo_dir", "last_export_dir"):
         prefs[key] = str(prefs.get(key) or "")
+    prefs["include_subfolders"] = bool(prefs.get("include_subfolders"))
+    recent = prefs.get("recent_projects")
+    prefs["recent_projects"] = [str(item) for item in recent if item] if isinstance(recent, list) else []
     return prefs
 
 

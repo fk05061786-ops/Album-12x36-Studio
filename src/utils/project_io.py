@@ -69,6 +69,40 @@ def _collect_paths(project_data: dict[str, Any]) -> list[str]:
     return paths
 
 
+def normalize_slot_layout(slots: Any) -> list[list[int]]:
+    """Backward-compatible [x, y, w, h] slot list; malformed entries are dropped."""
+    layout: list[list[int]] = []
+    for box in slots or []:
+        if not isinstance(box, (list, tuple)) or len(box) < 4:
+            continue
+        try:
+            x, y, w, h = (int(round(float(value))) for value in box[:4])
+        except (TypeError, ValueError):
+            continue
+        if w <= 0 or h <= 0:
+            continue
+        layout.append([x, y, w, h])
+    return layout
+
+
+def get_spread_slots(spread: Any) -> list[list[int]]:
+    """Persisted manual slot layout for a spread ([] for older project files)."""
+    if not isinstance(spread, dict):
+        return []
+    return normalize_slot_layout(spread.get("slots"))
+
+
+def set_spread_slots(spread: Any, slots: Any) -> None:
+    """Store a spread's slot layout, removing the key when there is nothing to keep."""
+    if not isinstance(spread, dict):
+        return
+    layout = normalize_slot_layout(slots)
+    if layout:
+        spread["slots"] = layout
+    else:
+        spread.pop("slots", None)
+
+
 def validate_missing_paths(project_data: dict[str, Any]) -> list[str]:
     """Return project template/photo paths that no longer exist on disk."""
     missing: list[str] = []
@@ -88,7 +122,10 @@ __all__ = [
     "PIXEL_SIZE",
     "DPI",
     "create_new_project",
+    "get_spread_slots",
+    "normalize_slot_layout",
     "save_project",
+    "set_spread_slots",
     "load_project",
     "validate_missing_paths",
 ]

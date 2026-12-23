@@ -329,16 +329,31 @@ def _save_preview(image, path: Path) -> None:
     _save_atomic(preview, path)
 
 
+def _is_group(layer) -> bool:
+    try:
+        check = getattr(layer, "is_group", None)
+        if callable(check):
+            return bool(check())
+        return str(getattr(layer, "kind", "") or "").lower() == "group"
+    except Exception:
+        return False
+
+
 def _composite_subset(psd, keep_visible: set[int]) -> Any:
     """Composite the PSD with only ``keep_visible`` layer indexes visible.
 
     Visibility is changed in memory only; the PSD file is never written.
+    Groups keep their own visibility: they are containers, so hiding one would
+    also hide every kept child inside it.
     """
     layers = list(psd.descendants())
     saved = [(layer, bool(getattr(layer, "visible", True))) for layer in layers]
     try:
         for index, (layer, was_visible) in enumerate(saved):
-            layer.visible = was_visible and index in keep_visible
+            if _is_group(layer):
+                layer.visible = was_visible
+            else:
+                layer.visible = was_visible and index in keep_visible
         return psd.composite(force=True)
     finally:
         for layer, was_visible in saved:

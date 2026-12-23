@@ -1,5 +1,14 @@
 import sys
 import traceback
+from pathlib import Path
+
+# `python src\main.py` puts src/ (not the project root) on sys.path, so the
+# `src` package would be unimportable. Add the project root for source runs;
+# a frozen (PyInstaller) build already bundles the package.
+if not getattr(sys, "frozen", False):
+    _project_root = str(Path(__file__).resolve().parents[1])
+    if _project_root not in sys.path:
+        sys.path.insert(0, _project_root)
 
 
 def main() -> int:

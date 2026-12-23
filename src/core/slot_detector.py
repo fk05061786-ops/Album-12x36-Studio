@@ -226,8 +226,10 @@ def _plausible_slot_box(
         return False
     if box_width < width * 0.02 or box_height < height * 0.02:
         return False
-    # Extreme strips are text bars or frame edges, not photo fields.
-    if not 0.12 <= box_width / float(box_height) <= 8.0:
+    # Extreme strips are text bars, ribbons or frame edges, not photo fields.
+    # 5:1 still allows a 10x2 inch panorama in a 12x36 spread; beyond that the
+    # region is a banner (verified against real album templates).
+    if not 0.2 <= box_width / float(box_height) <= 5.0:
         return False
     # Full-width/full-height strips are background or edge bars, not slots.
     if box_width >= width * 0.95 or box_height >= height * 0.95:
@@ -569,6 +571,18 @@ def _scale_boxes(
     return scaled
 
 
+def _merge_overlapping_boxes(boxes: list[list[int]], threshold: float = 0.6) -> list[list[int]]:
+    """Drop boxes that mostly duplicate a larger one; keeps a stable reading order."""
+    ordered = sorted(boxes, key=lambda box: box[2] * box[3], reverse=True)
+    kept: list[list[int]] = []
+    for box in ordered:
+        if any(_overlap_ratio(box, other) >= threshold for other in kept):
+            continue
+        kept.append(box)
+    kept.sort(key=lambda box: (box[1], box[0], -(box[2] * box[3])))
+    return kept
+
+
 def detect_slots(
     template_path: str | Path,
     expected_count: int = 0,
@@ -627,6 +641,7 @@ def detect_slots(
     if boxes and source_width and source_height:
         scaled = _scale_boxes(boxes, source_width, source_height, sheet_width, sheet_height)
         if scaled:
+            scaled = _merge_overlapping_boxes(scaled)
             if expected_count:
                 return scaled[: max(1, int(expected_count))]
             return scaled

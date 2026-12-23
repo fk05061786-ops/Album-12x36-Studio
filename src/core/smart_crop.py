@@ -7,6 +7,7 @@ from typing import Any
 
 # Cache key: resolved path + mtime_ns + file size.
 _FACE_CACHE: dict[tuple[str, int, int], list[list[int]]] = {}
+_FACE_CACHE_MAX = 512
 _DETECTOR_READY = False
 _DETECTOR: tuple[str, Any] | None = None
 
@@ -121,6 +122,9 @@ def detect_faces(image: Any) -> list[list[int]]:
         faces = [_pad_box(box, width, height) for box in raw_boxes]
         faces.sort(key=lambda box: _importance(box, width, height), reverse=True)
         if path_key is not None:
+            if len(_FACE_CACHE) >= _FACE_CACHE_MAX:
+                # Simple bound: face boxes are cheap to recompute if needed again.
+                _FACE_CACHE.clear()
             _FACE_CACHE[path_key] = [list(box) for box in faces]
         return faces
     except Exception:
@@ -217,8 +221,11 @@ def compute_smart_crop_pan(
 
     center_x = (union_x1 + union_x2) / 2.0 * scale - offset_x
     center_y = (union_y1 + union_y2) / 2.0 * scale - offset_y
-    pan_x = _clamp(max_x / 2.0 + (center_x - zoom_w / 2.0), 0, max_x)
-    pan_y = _clamp(max_y / 2.0 + (center_y - zoom_h / 2.0), 0, max_y)
+    # Pan is a signed offset from the centred crop: the exporter and the canvas
+    # both add max/2 before clamping, so return the offset, not the absolute
+    # crop coordinate, clamped to the half-range on each axis.
+    pan_x = _clamp(center_x - zoom_w / 2.0, -(max_x / 2.0), max_x / 2.0)
+    pan_y = _clamp(center_y - zoom_h / 2.0, -(max_y / 2.0), max_y / 2.0)
     return (int(round(pan_x)), int(round(pan_y)))
 
 

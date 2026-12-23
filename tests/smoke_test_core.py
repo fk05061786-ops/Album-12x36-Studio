@@ -993,6 +993,73 @@ def check_auto_album_matching():
     assert any(spread["auto_build"]["slot_shortfall"] for spread in spreads)
 
 
+def check_auto_album_staging_mode():
+    slots = [
+        [0, 0, 5400, 1800],
+        [5400, 0, 5400, 1800],
+        [0, 1800, 5400, 1800],
+        [5400, 1800, 5400, 1800],
+    ]
+    templates = [{"name": "T", "path": "/tmp/t.psd"}]
+    photos = [
+        {"id": f"p{i}", "path": f"/tmp/p{i}.jpg", "width": 4000, "height": 3000}
+        for i in range(6)
+    ]
+
+    # Default behavior keeps repeating photos so no detected slot stays empty.
+    filled = auto_album.build_album_spreads(
+        templates,
+        photos,
+        slot_detector_fn=lambda _p: slots,
+        spread_count=1,
+        template_mode=auto_album.TEMPLATE_MODE_ALL,
+    )
+    filled_ids = [p["photo_id"] for spread in filled for p in spread["placements"]]
+    assert len(filled_ids) > len(set(filled_ids))
+
+    # Staging / Unplaced Only: one planned sheet, no repeats, overflow kept.
+    import logging
+
+    logging.disable(logging.WARNING)
+    try:
+        staged = auto_album.build_album_spreads(
+            templates,
+            photos,
+            slot_detector_fn=lambda _p: slots,
+            spread_count=1,
+            template_mode=auto_album.TEMPLATE_MODE_ALL,
+            fill_empty_slots=False,
+            overflow_to_staging=True,
+        )
+    finally:
+        logging.disable(logging.NOTSET)
+    assert len(staged) == 1
+    staged_ids = [p["photo_id"] for p in staged[0]["placements"]]
+    assert len(staged_ids) == 4 and len(set(staged_ids)) == 4
+    assert set(staged_ids) == {"p0", "p1", "p2", "p3"}
+    meta = staged[0]["auto_build"]
+    assert meta["fill_empty_slots"] is False
+    assert meta["overflow_to_staging"] is True
+    assert len(meta["staging_photo_ids"]) == 2
+    assert meta["serial_order_preserved"] is True
+
+    # Empty slots stay empty (markers kept) when there are fewer photos than slots.
+    logging.disable(logging.WARNING)
+    try:
+        no_repeat = auto_album.build_album_spreads(
+            templates,
+            photos[:3],
+            slot_detector_fn=lambda _p: slots,
+            spread_count=1,
+            template_mode=auto_album.TEMPLATE_MODE_ALL,
+            fill_empty_slots=False,
+        )
+    finally:
+        logging.disable(logging.NOTSET)
+    assert len(no_repeat[0]["placements"]) == 3
+    assert no_repeat[0]["auto_build"]["marker_slots"] == 1
+
+
 def check_auto_album_batch_selection():
     # 4 portrait + 4 landscape slots vs 8 landscape-only slots.
     mixed_slots = [
@@ -1626,6 +1693,82 @@ def check_main_window_wiring():
                 assert frame["viewport"]["width"] > 0
                 turn = preview3d.compute_page_turn(0, 1, 0.5, "next")
                 assert turn.direction in ("next", "idle")
+
+                # Canvas z-order is explicit and decorations render as QGraphics items.
+                from src.ui import canvas_view as canvas_module
+
+                assert (
+                    canvas_module.Z_SLOT
+                    > canvas_module.Z_DECORATION
+                    > canvas_module.Z_FOREGROUND
+                    > canvas_module.Z_STAGING
+                    > canvas_module.Z_SLOT_PHOTO
+                    > canvas_module.Z_SHEET
+                )
+                before = len(window._spread_decorations())
+                window.decoration_combo.setCurrentText("date_text")
+                window.add_decoration()
+                assert window.canvas.decoration_count() == before + 1
+                window.decoration_list.setCurrentRow(0)
+                window.remove_decoration()
+                assert window.canvas.decoration_count() == before
+                window.undo_stack.undo()
+                assert window.canvas.decoration_count() == before + 1
+                window.undo_stack.redo()
+                assert window.canvas.decoration_count() == before
+
+                # Clipping fixes: the search has its own row, strip fits two lines.
+                assert window.template_search.minimumWidth() >= 140
+                assert (
+                    window.spread_strip.gridSize().height()
+                    > window.spread_strip.iconSize().height()
+                )
+
+                # Staging / Unplaced Only: park overflow without filling slots.
+                png = Path(td) / "staging.png"
+                _make_test_png(png)
+                window.photos = [{"path": str(png), "name": "staging", "thumbnail": ""}]
+                window._refresh_photo_list()
+                assert window.staging_list.count() == 1
+                window.staging_list.setCurrentRow(0)
+                window.park_selected_staging_photo()
+                staging = window.project["spreads"][0].get("staging") or []
+                assert len(staging) == 1 and staging[0]["photo_path"] == str(png)
+                assert window.staging_list.count() == 0
+                assert len(window.canvas._staging_items) == 1
+                # Paint the whole scene offscreen so DecorationItem/StagingPhotoItem
+                # paint paths actually execute (never covered by widget-free checks).
+                from PySide6.QtCore import QRectF as _QRectF
+                from PySide6.QtGui import QImage, QPainter
+
+                rendered = QImage(320, 120, QImage.Format.Format_ARGB32)
+                rendered.fill(0)
+                painter = QPainter(rendered)
+                try:
+                    window.canvas.scene().render(
+                        painter, _QRectF(0, 0, 320, 120), _QRectF(0, 0, 10800, 3600)
+                    )
+                finally:
+                    painter.end()
+                assert not rendered.isNull()
+                # Staging items are unlinked: no slot placement was created.
+                assert all(
+                    p.get("photo_path") != str(png)
+                    for p in window.project["spreads"][0].get("placements") or []
+                )
+                window.undo_stack.undo()
+                assert "staging" not in window.project["spreads"][0]
+                assert window.staging_list.count() == 1
+                # In staging mode a canvas drop parks instead of filling a slot.
+                window.staging_only_check.setChecked(True)
+                assert window.canvas.staging_mode() is True
+                window._on_staging_dropped(str(png), 900.0, 700.0)
+                assert len(window.project["spreads"][0].get("staging") or []) == 1
+                window._on_staging_removed(0)
+                assert "staging" not in window.project["spreads"][0]
+                window.undo_stack.undo()
+                assert len(window.project["spreads"][0].get("staging") or []) == 1
+                window.staging_only_check.setChecked(False)
             finally:
                 window.undo_stack.clear()
                 window.close()
@@ -1663,6 +1806,7 @@ if __name__ == "__main__":
     check("auto_album template rotation", check_template_rotation)
     check("all mode fills JPG/PNG", check_all_mode_fills_jpg_png)
     check("auto_album template modes", check_template_modes)
+    check("auto_album staging mode", check_auto_album_staging_mode)
     check("unplaced photos copy", check_unplaced_photos_copy)
     check("layout_engine fallback slots", check_layout_engine_fallback_slots)
     check("layout_engine conflict analysis", check_layout_engine_conflict_analysis)

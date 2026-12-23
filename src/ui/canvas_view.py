@@ -3,7 +3,17 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QAction, QBrush, QColor, QImage, QPen, QPixmap, QTransform
+from PySide6.QtGui import (
+    QAction,
+    QBrush,
+    QColor,
+    QFont,
+    QFontMetricsF,
+    QImage,
+    QPen,
+    QPixmap,
+    QTransform,
+)
 from PySide6.QtWidgets import (
     QGraphicsItem,
     QGraphicsLineItem,
@@ -27,6 +37,18 @@ SAFE_ZONE_PX = 150
 HANDLE_SIZE = 140
 MIN_EDIT_SLOT_PX = 100
 MAX_UNDO_STEPS = 50
+
+# Explicit scene z-order. Template artwork sits at the bottom, slot photos above
+# it, free-floating staging photos above those, the PSD foreground frame above
+# the artwork (stickers/text may sit above the frame), and interactive slot
+# handles on top of everything.
+Z_SHEET = -10
+Z_SLOT_PHOTO = -1
+Z_STAGING = 1
+Z_FOREGROUND = 5
+Z_DECORATION = 6
+Z_SLOT = 10
+Z_GUIDE = 20
 
 _HANDLE_CURSORS = {
     "tl": Qt.CursorShape.SizeFDiagCursor,
@@ -72,7 +94,7 @@ class SlotRectItem(QGraphicsRectItem):
         self._editable = False
         self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
         self.setAcceptHoverEvents(True)
-        self.setZValue(10)
+        self.setZValue(Z_SLOT)
         self._apply_style()
 
     def set_selected_visual(self, selected: bool) -> None:
@@ -151,6 +173,138 @@ class SlotRectItem(QGraphicsRectItem):
         super().hoverLeaveEvent(event)
 
 
+class StagingPhotoItem(QGraphicsPixmapItem):
+    """A free-floating photo parked on the canvas, outside the slot grid.
+
+    Staging items are deliberately unlinked from slots: they never fill an empty
+    slot, never enter ``spread["placements"]`` and never affect the Unplaced
+    folder export. They only keep an overflow photo visible and movable.
+    """
+
+    def __init__(self, index: int, pixmap: QPixmap):
+        super().__init__(pixmap)
+        self.staging_index = int(index)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
+        self.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsSelectable, True)
+        self.setZValue(Z_STAGING)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setToolTip("Staging photo (not linked to a slot) - drag to park, right-click to remove")
+
+
+class DecorationItem(QGraphicsItem):
+    """Paints one decoration (text, sticker, frame or mask) on the canvas.
+
+    Image decorations stretch to their box for frames/masks and keep their
+    aspect ratio for stickers; text decorations pick the largest font size that
+    still fits the box. Missing assets draw a labelled dashed placeholder so a
+    decoration is never silently invisible.
+    """
+
+    _TYPE_COLORS = {
+        "sticker": "#d8b86f",
+        "frame": "#c9a227",
+        "text": "#7cc7a0",
+        "mask": "#8a8f98",
+    }
+
+    def __init__(self, decoration: dict):
+        super().__init__()
+        data = dict(decoration or {})
+        box = data.get("box") or [0, 0, 200, 200]
+        try:
+            x, y, width, height = (float(value) for value in box[:4])
+        except (TypeError, ValueError):
+            x, y, width, height = 0.0, 0.0, 200.0, 200.0
+        self._rect = QRectF(x, y, max(1.0, width), max(1.0, height))
+        self._kind = str(data.get("decoration_type") or "sticker").lower()
+        self._asset = str(data.get("asset_path") or "")
+        self._pixmap = QPixmap()
+        self._scaled = QPixmap()
+        if self._kind != "text" and self._asset and Path(self._asset).exists():
+            self._pixmap = QPixmap(self._asset)
+            if not self._pixmap.isNull():
+                target = self._rect.size().toSize()
+                mode = (
+                    Qt.AspectRatioMode.IgnoreAspectRatio
+                    if self._kind in ("frame", "mask")
+                    else Qt.AspectRatioMode.KeepAspectRatio
+                )
+                self._scaled = self._pixmap.scaled(
+                    max(1, target.width()),
+                    max(1, target.height()),
+                    mode,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+        try:
+            opacity = max(0.0, min(1.0, float(data.get("opacity", 1.0))))
+        except (TypeError, ValueError):
+            opacity = 1.0
+        self.setOpacity(opacity)
+        try:
+            self.setRotation(float(data.get("rotation", 0.0) or 0.0))
+        except (TypeError, ValueError):
+            pass
+        self.setTransformOriginPoint(self._rect.center())
+        self.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
+        try:
+            z_order = int(data.get("z_order", 0) or 0)
+        except (TypeError, ValueError):
+            z_order = 0
+        # Frames and masks sit just under the PSD foreground; stickers and text
+        # sit just above it, but always below the interactive slot handles.
+        base = Z_FOREGROUND - 0.5 if self._kind in ("frame", "mask") else Z_DECORATION
+        self.setZValue(base + min(900, max(0, z_order)) / 1000.0)
+
+    def boundingRect(self) -> QRectF:  # noqa: N802 - Qt API
+        return self._rect
+
+    def _fitted_font(self, width: float, height: float) -> QFont:
+        font = QFont("Georgia")
+        size = max(6, int(height * 0.55))
+        font.setPixelSize(size)
+        metrics = QFontMetricsF(font)
+        text_width = metrics.horizontalAdvance(self._asset or "Text")
+        if text_width > 0 and width > 0:
+            size = max(6, min(size, int(size * (width * 0.92) / text_width)))
+            font.setPixelSize(size)
+        return font
+
+    def paint(self, painter, option, widget=None):
+        painter.save()
+        color = QColor(self._TYPE_COLORS.get(self._kind, "#d8b86f"))
+        if self._kind == "text":
+            painter.setPen(color)
+            painter.setFont(self._fitted_font(self._rect.width(), self._rect.height()))
+            painter.drawText(
+                self._rect,
+                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                self._asset or "Text",
+            )
+        elif not self._scaled.isNull():
+            left = self._rect.x() + (self._rect.width() - self._scaled.width()) / 2.0
+            top = self._rect.y() + (self._rect.height() - self._scaled.height()) / 2.0
+            painter.drawPixmap(int(left), int(top), self._scaled)
+        else:
+            pen = QPen(color)
+            pen.setWidth(6)
+            pen.setStyle(Qt.PenStyle.DashLine)
+            painter.setPen(pen)
+            painter.setBrush(QBrush(QColor(color.red(), color.green(), color.blue(), 26)))
+            inner = self._rect.adjusted(6, 6, -6, -6)
+            painter.drawRoundedRect(inner, 18, 18)
+            label = self._asset or f"{self._kind} (no asset)"
+            font = QFont("Georgia")
+            font.setPixelSize(max(6, int(inner.height() * 0.35)))
+            painter.setFont(font)
+            painter.setPen(color)
+            painter.drawText(
+                inner,
+                Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                Path(label).name if self._kind != "text" else label,
+            )
+        painter.restore()
+
+
 class CanvasView(QGraphicsView):
     """12x36 canvas with photo slot rectangles, zoom/pan and drop support."""
 
@@ -159,6 +313,9 @@ class CanvasView(QGraphicsView):
     slot_context_action = Signal(int, str)  # slot_index, action_name
     slots_changed = Signal(list)  # emitted after add/delete/move/resize/undo/redo
     photo_panned = Signal(int, float, float)  # slot_index, pan_x, pan_y (drag finished)
+    staging_dropped = Signal(str, float, float)  # photo_path, scene_x, scene_y
+    staging_moved = Signal(int, float, float)  # staging index, scene_x, scene_y
+    staging_removed = Signal(int)  # staging index
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -172,12 +329,12 @@ class CanvasView(QGraphicsView):
 
         self._sheet_item = QGraphicsPixmapItem()
         self._sheet_item.setPos(0, 0)
-        self._sheet_item.setZValue(-10)
+        self._sheet_item.setZValue(Z_SHEET)
         self._scene.addItem(self._sheet_item)
 
         # Foreground overlay of a layered PSD: above photos, below slot handles.
         self._foreground_item = QGraphicsPixmapItem()
-        self._foreground_item.setZValue(5)
+        self._foreground_item.setZValue(Z_FOREGROUND)
         self._foreground_item.setAcceptedMouseButtons(Qt.MouseButton.NoButton)
         self._scene.addItem(self._foreground_item)
 
@@ -185,6 +342,12 @@ class CanvasView(QGraphicsView):
         self._photo_items: dict[int, QGraphicsPixmapItem] = {}
         self._photo_sources: dict[int, QPixmap] = {}
         self._slot_placements: dict[int, dict] = {}
+        self._staging_items: list[StagingPhotoItem] = []
+        self._decoration_items: list[DecorationItem] = []
+        self._staging_mode = False
+        self._staging_drag_index = -1
+        self._staging_drag_origin = QPointF()
+        self._staging_drag_start = QPointF()
         self._guide_items: list[QGraphicsItem] = []
         self._show_guides = False
         self._show_print_guides = False
@@ -252,7 +415,7 @@ class CanvasView(QGraphicsView):
             crease_pen.setStyle(Qt.PenStyle.DashLine)
             crease = QGraphicsLineItem(SHEET_WIDTH_PX / 2, 0, SHEET_WIDTH_PX / 2, SHEET_HEIGHT_PX)
             crease.setPen(crease_pen)
-            crease.setZValue(20)
+            crease.setZValue(Z_GUIDE)
             crease.setOpacity(0.9)
             self._scene.addItem(crease)
             self._guide_items.append(crease)
@@ -271,15 +434,15 @@ class CanvasView(QGraphicsView):
             )
             margin.setPen(margin_pen)
             margin.setBrush(QBrush(Qt.BrushStyle.NoBrush))
-            margin.setZValue(20)
+            margin.setZValue(Z_GUIDE)
             margin.setOpacity(0.75)
             self._scene.addItem(margin)
             self._guide_items.append(margin)
 
         if self._show_print_guides:
             # Orange = bleed (trimmed), blue = safe zone (keep text/faces inside).
-            self._add_guide_rect(BLEED_PX, "#ff8c42", 21)
-            self._add_guide_rect(SAFE_ZONE_PX, "#3fa7ff", 22)
+            self._add_guide_rect(BLEED_PX, "#ff8c42", Z_GUIDE + 1)
+            self._add_guide_rect(SAFE_ZONE_PX, "#3fa7ff", Z_GUIDE + 2)
 
     # ---------- Slots / template ----------
 
@@ -377,6 +540,71 @@ class CanvasView(QGraphicsView):
                 SHEET_HEIGHT_PX / max(1, pixmap.height()),
             )
         )
+
+    # ---------- Staging photos / decorations ----------
+
+    def set_staging_mode(self, enabled: bool) -> None:
+        """Route canvas drops to the staging layer instead of filling slots."""
+        self._staging_mode = bool(enabled)
+
+    def staging_mode(self) -> bool:
+        return self._staging_mode
+
+    def set_staging_items(self, items: list[dict]) -> None:
+        """Rebuild the free-floating staging layer from spread["staging"]."""
+        for item in self._staging_items:
+            self._scene.removeItem(item)
+        self._staging_items = []
+        for index, data in enumerate(items or []):
+            if not isinstance(data, dict):
+                continue
+            photo_path = str(data.get("photo_path") or data.get("path") or "")
+            if not photo_path:
+                continue
+            pixmap = _pixmap_from_photo(photo_path)
+            if pixmap.isNull():
+                continue
+            box = data.get("box") or [0, 0, 1200, 800]
+            try:
+                width = max(1, int(box[2]))
+                height = max(1, int(box[3]))
+                left = float(box[0])
+                top = float(box[1])
+            except (TypeError, ValueError, IndexError):
+                width, height, left, top = 1200, 800, 0.0, 0.0
+            scaled = pixmap.scaled(
+                width,
+                height,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            item = StagingPhotoItem(index, scaled)
+            left = max(0.0, min(float(SHEET_WIDTH_PX - scaled.width()), left))
+            top = max(0.0, min(float(SHEET_HEIGHT_PX - scaled.height()), top))
+            item.setPos(left, top)
+            self._scene.addItem(item)
+            self._staging_items.append(item)
+
+    def staging_positions(self) -> dict[int, tuple[float, float]]:
+        return {
+            item.staging_index: (float(item.pos().x()), float(item.pos().y()))
+            for item in self._staging_items
+        }
+
+    def set_decorations(self, decorations: list[dict]) -> None:
+        """Rebuild the decoration layer (text/sticker/frame/mask) for a spread."""
+        for item in self._decoration_items:
+            self._scene.removeItem(item)
+        self._decoration_items = []
+        for data in decorations or []:
+            if not isinstance(data, dict):
+                continue
+            item = DecorationItem(data)
+            self._scene.addItem(item)
+            self._decoration_items.append(item)
+
+    def decoration_count(self) -> int:
+        return len(self._decoration_items)
 
     def slot_count(self) -> int:
         return len(self._slots)
@@ -618,7 +846,7 @@ class CanvasView(QGraphicsView):
             self._scene.removeItem(old)
         item = QGraphicsPixmapItem(cropped)
         item.setPos(rect.x(), rect.y())
-        item.setZValue(-1)
+        item.setZValue(Z_SLOT_PHOTO)
         self._scene.addItem(item)
         self._photo_items[slot_index] = item
 
@@ -678,7 +906,19 @@ class CanvasView(QGraphicsView):
             event.accept()
             return
 
-        item = self.itemAt(event.position().toPoint())
+        view_pos = event.position().toPoint()
+        if event.button() == Qt.MouseButton.LeftButton:
+            # Staging photos may sit under the (transparent but mouse-accepting)
+            # slot handles, so hit-test the whole stack instead of itemAt().
+            for candidate in self.items(view_pos):
+                if isinstance(candidate, StagingPhotoItem):
+                    self._staging_drag_index = candidate.staging_index
+                    self._staging_drag_origin = QPointF(candidate.pos())
+                    self._staging_drag_start = self.mapToScene(view_pos)
+                    candidate.setCursor(Qt.CursorShape.ClosedHandCursor)
+                    event.accept()
+                    return
+        item = self.itemAt(view_pos)
         if isinstance(item, SlotRectItem):
             self.select_slot(item.slot_index)
             self.slot_selected.emit(item.slot_index)
@@ -713,6 +953,22 @@ class CanvasView(QGraphicsView):
             event.accept()
             return
 
+        if self._staging_drag_index >= 0:
+            scene_pos = self.mapToScene(event.position().toPoint())
+            delta = scene_pos - self._staging_drag_start
+            item = next(
+                (
+                    candidate
+                    for candidate in self._staging_items
+                    if candidate.staging_index == self._staging_drag_index
+                ),
+                None,
+            )
+            if item is not None:
+                item.setPos(self._staging_drag_origin + delta)
+            event.accept()
+            return
+
         if self._pan_drag_slot >= 0:
             scene_pos = self.mapToScene(event.position().toPoint())
             delta = scene_pos - self._pan_drag_start
@@ -732,6 +988,23 @@ class CanvasView(QGraphicsView):
                 self._push_undo(self._drag_snapshot)
                 self._emit_slots_changed()
             self._drag_handle = None
+            event.accept()
+            return
+
+        if self._staging_drag_index >= 0:
+            index = self._staging_drag_index
+            self._staging_drag_index = -1
+            item = next(
+                (candidate for candidate in self._staging_items if candidate.staging_index == index),
+                None,
+            )
+            if item is not None:
+                item.setCursor(Qt.CursorShape.OpenHandCursor)
+                x = max(0.0, min(float(SHEET_WIDTH_PX - item.pixmap().width()), float(item.pos().x())))
+                y = max(0.0, min(float(SHEET_HEIGHT_PX - item.pixmap().height()), float(item.pos().y())))
+                item.setPos(x, y)
+                if x != self._staging_drag_origin.x() or y != self._staging_drag_origin.y():
+                    self.staging_moved.emit(index, x, y)
             event.accept()
             return
 
@@ -777,6 +1050,17 @@ class CanvasView(QGraphicsView):
             event.accept()
             return
         item = self.itemAt(event.pos())
+        staging = next(
+            (candidate for candidate in self.items(event.pos()) if isinstance(candidate, StagingPhotoItem)),
+            None,
+        )
+        if staging is not None:
+            menu = QMenu(self)
+            remove_action = menu.addAction("Remove Staging Photo")
+            chosen = menu.exec(event.globalPos())
+            if chosen is remove_action:
+                self.staging_removed.emit(staging.staging_index)
+            return
         if isinstance(item, SlotRectItem):
             slot_index = item.slot_index
             self.select_slot(slot_index)
@@ -814,6 +1098,14 @@ class CanvasView(QGraphicsView):
         if not urls:
             super().dropEvent(event)
             return
+        if self._staging_mode:
+            # Staging / Unplaced Only: park the photo instead of forcing slot fill.
+            scene_pos = self.mapToScene(event.position().toPoint())
+            self.staging_dropped.emit(
+                urls[0].toLocalFile(), float(scene_pos.x()), float(scene_pos.y())
+            )
+            event.acceptProposedAction()
+            return
         item = self.itemAt(event.position().toPoint())
         slot_index = item.slot_index if isinstance(item, SlotRectItem) else (self._selected_slot if self._selected_slot >= 0 else 0)
         if 0 <= slot_index < len(self._slots):
@@ -821,4 +1113,17 @@ class CanvasView(QGraphicsView):
         event.acceptProposedAction()
 
 
-__all__ = ["CanvasView", "SlotRectItem", "SAFE_MARGIN_PX"]
+__all__ = [
+    "CanvasView",
+    "DecorationItem",
+    "SAFE_MARGIN_PX",
+    "SlotRectItem",
+    "StagingPhotoItem",
+    "Z_DECORATION",
+    "Z_FOREGROUND",
+    "Z_GUIDE",
+    "Z_SHEET",
+    "Z_SLOT",
+    "Z_SLOT_PHOTO",
+    "Z_STAGING",
+]

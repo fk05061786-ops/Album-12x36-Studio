@@ -8,7 +8,7 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, QUrl
+from PySide6.QtCore import QMimeData, QRectF, QSize, Qt, QTimer, QUrl
 from PySide6.QtGui import (
     QAction,
     QActionGroup,
@@ -133,6 +133,25 @@ def _app_icon_path() -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+class PhotoDragList(QListWidget):
+    """Icon list that drags photo file paths stored in the item's UserRole.
+
+    Photo rows keep a dict in UserRole while staging rows keep the path string;
+    both become file URLs so the canvas can accept them like a file-manager drop.
+    """
+
+    def mimeData(self, items):  # noqa: N802 - Qt API
+        mime = QMimeData()
+        urls = []
+        for item in items:
+            data = item.data(Qt.ItemDataRole.UserRole)
+            path = str(data.get("path") or "") if isinstance(data, dict) else str(data or "")
+            if path and Path(path).exists():
+                urls.append(QUrl.fromLocalFile(str(Path(path))))
+        mime.setUrls(urls)
+        return mime
+
+
 class MainWindow(QMainWindow):
     """Three-pane studio workspace for assembling 12x36 album sheets."""
 
@@ -216,6 +235,13 @@ class MainWindow(QMainWindow):
         self.template_mode_combo.setToolTip("Which templates Auto-Build may use")
         self.template_mode_combo.currentIndexChanged.connect(self._on_template_mode_changed)
         self.toolbar.addWidget(self.template_mode_combo)
+        self.staging_only_check = QCheckBox("Staging / Unplaced Only")
+        self.staging_only_check.setToolTip(
+            "Auto-Build never repeats a photo into an empty slot. Overflow photos "
+            "stay in the Staging / Unplaced tray and can be parked on the canvas."
+        )
+        self.staging_only_check.toggled.connect(self._on_staging_mode_toggled)
+        self.toolbar.addWidget(self.staging_only_check)
         self.toolbar.addSeparator()
 
         file_actions = [
@@ -307,18 +333,24 @@ class MainWindow(QMainWindow):
         filter_row.setSpacing(6)
         self.template_search = QLineEdit()
         self.template_search.setPlaceholderText("Search templates...")
+        self.template_search.setClearButtonEnabled(True)
+        self.template_search.setMinimumWidth(140)
         self.template_search.textChanged.connect(self._refresh_template_list)
         self.template_filter = QComboBox()
         self.template_filter.addItems(["All", "PSD", "PNG", "12x36", "Favorites"])
+        self.template_filter.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.template_filter.setMinimumContentsLength(4)
         self.template_filter.currentTextChanged.connect(self._refresh_template_list)
         self.favorite_btn = QPushButton("★")
         self.favorite_btn.setCheckable(True)
         self.favorite_btn.setFixedWidth(32)
         self.favorite_btn.setToolTip("Mark the selected template as a favorite")
         self.favorite_btn.toggled.connect(self._on_favorite_toggled)
-        filter_row.addWidget(self.template_search, 1)
-        filter_row.addWidget(self.template_filter)
+        filter_row.addWidget(self.template_filter, 1)
         filter_row.addWidget(self.favorite_btn)
+        left_layout.addWidget(self.template_search)
         left_layout.addLayout(filter_row)
 
         self.template_list = QListWidget()
@@ -364,6 +396,10 @@ class MainWindow(QMainWindow):
         self.canvas.slot_context_action.connect(self._on_slot_context_action)
         self.canvas.slots_changed.connect(self._on_canvas_slots_changed)
         self.canvas.photo_panned.connect(self._on_photo_panned)
+        self.canvas.staging_dropped.connect(self._on_staging_dropped)
+        self.canvas.staging_moved.connect(self._on_staging_moved)
+        self.canvas.staging_removed.connect(self._on_staging_removed)
+        self.canvas.set_staging_mode(self.staging_only_check.isChecked())
 
         view_row = QHBoxLayout()
         view_row.setSpacing(6)
@@ -399,10 +435,10 @@ class MainWindow(QMainWindow):
         self.spread_strip.setWrapping(False)
         self.spread_strip.setMovement(QListWidget.Movement.Static)
         self.spread_strip.setResizeMode(QListWidget.ResizeMode.Adjust)
-        self.spread_strip.setIconSize(QSize(132, 44))
-        self.spread_strip.setGridSize(QSize(150, 76))
+        self.spread_strip.setIconSize(QSize(150, 50))
+        self.spread_strip.setGridSize(QSize(176, 98))
         self.spread_strip.setSpacing(6)
-        self.spread_strip.setMaximumHeight(96)
+        self.spread_strip.setMaximumHeight(118)
         self.spread_strip.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         self.spread_strip.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.spread_strip.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -466,7 +502,9 @@ class MainWindow(QMainWindow):
         photo_filter_row.addWidget(self.photo_sort)
         right_layout.addLayout(photo_filter_row)
 
-        self.photo_list = QListWidget()
+        self.photo_list = PhotoDragList()
+        self.photo_list.setDragEnabled(True)
+        self.photo_list.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
         self.photo_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.photo_list.setViewMode(QListWidget.ViewMode.IconMode)
         self.photo_list.setIconSize(QSize(120, 120))
@@ -477,6 +515,35 @@ class MainWindow(QMainWindow):
         self.photo_list.setWordWrap(True)
         self.photo_list.itemClicked.connect(self._on_photo_selected)
         right_layout.addWidget(self.photo_list, 1)
+
+        staging_group = QGroupBox("Staging / Unplaced")
+        staging_layout = QVBoxLayout(staging_group)
+        staging_layout.setSpacing(6)
+        self.staging_list = PhotoDragList()
+        self.staging_list.setDragEnabled(True)
+        self.staging_list.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
+        self.staging_list.setIconSize(QSize(48, 48))
+        self.staging_list.setMaximumHeight(110)
+        self.staging_list.setToolTip(
+            "Photos not placed on any sheet. Double-click to park one on the canvas."
+        )
+        self.staging_list.itemDoubleClicked.connect(
+            lambda _item: self.park_selected_staging_photo()
+        )
+        staging_layout.addWidget(self.staging_list)
+        staging_row = QHBoxLayout()
+        staging_row.setSpacing(6)
+        self.park_staging_btn = QPushButton("Park on Canvas")
+        self.park_staging_btn.setToolTip(
+            "Place the selected photo as an unlinked staging item (never fills a slot)"
+        )
+        self.park_staging_btn.clicked.connect(self.park_selected_staging_photo)
+        self.refresh_staging_btn = QPushButton("Refresh")
+        self.refresh_staging_btn.clicked.connect(self._refresh_staging_tray)
+        staging_row.addWidget(self.park_staging_btn)
+        staging_row.addWidget(self.refresh_staging_btn)
+        staging_layout.addLayout(staging_row)
+        right_layout.addWidget(staging_group)
 
         inspector = QGroupBox("Slot Inspector")
         insp = QGridLayout(inspector)
@@ -973,6 +1040,146 @@ class MainWindow(QMainWindow):
                         used.add(str(Path(path)))
         return used
 
+    # ---------- Staging / Unplaced ----------
+
+    def _on_staging_mode_toggled(self, checked: bool) -> None:
+        self.canvas.set_staging_mode(bool(checked))
+        self._refresh_staging_tray()
+        self.statusBar().showMessage(
+            "Staging mode: Auto-Build will not repeat photos into empty slots"
+            if checked
+            else "Staging mode off: Auto-Build may repeat photos into empty slots",
+            4000,
+        )
+
+    def _spread_staging(self) -> list[dict]:
+        staging = self._ensure_spread().get("staging")
+        if not isinstance(staging, list):
+            return []
+        return [dict(item) for item in staging if isinstance(item, dict)]
+
+    def _parked_photo_paths(self) -> set[str]:
+        parked: set[str] = set()
+        for spread in self.project.get("spreads", []) or []:
+            if not isinstance(spread, dict):
+                continue
+            for item in spread.get("staging", []) or []:
+                if isinstance(item, dict):
+                    path = str(item.get("photo_path") or item.get("path") or "")
+                    if path:
+                        parked.add(str(Path(path)))
+        return parked
+
+    def _refresh_staging_tray(self) -> None:
+        if not hasattr(self, "staging_list"):
+            return
+        used = self._used_photo_paths()
+        parked = self._parked_photo_paths()
+        self.staging_list.clear()
+        shown = 0
+        for item in self.photos:
+            path = str(item.get("path") or "")
+            if not path:
+                continue
+            key = str(Path(path))
+            if key in used or key in parked:
+                continue
+            thumb = str(item.get("thumbnail") or "")
+            icon = self._photo_icon_cache.get(thumb) if thumb else None
+            if icon is None:
+                icon = QIcon(thumb) if thumb and Path(thumb).exists() else QIcon()
+            row = QListWidgetItem(icon, Path(path).name)
+            row.setData(Qt.ItemDataRole.UserRole, path)
+            row.setToolTip(path)
+            self.staging_list.addItem(row)
+            shown += 1
+            if shown >= 300:
+                break
+        self.staging_list.setToolTip(
+            f"{self.staging_list.count()} unplaced photo(s). "
+            "Double-click one to park it on the current sheet."
+        )
+
+    def _on_staging_dropped(self, photo_path: str, x: float, y: float) -> None:
+        self._park_photo_on_canvas(photo_path, x=x, y=y)
+
+    def _on_staging_moved(self, index: int, x: float, y: float) -> None:
+        staging = self._spread_staging()
+        if not 0 <= index < len(staging):
+            return
+        before = json.loads(json.dumps(staging))
+        box = list(staging[index].get("box") or [0, 0, 1200, 800])
+        box[0] = int(round(x))
+        box[1] = int(round(y))
+        staging[index]["box"] = box
+        self.undo_stack.push(
+            StagingCommand(self, self.current_spread, before, staging, "Move staging photo")
+        )
+
+    def _on_staging_removed(self, index: int) -> None:
+        staging = self._spread_staging()
+        if not 0 <= index < len(staging):
+            return
+        before = json.loads(json.dumps(staging))
+        after = staging[:index] + staging[index + 1 :]
+        self.undo_stack.push(
+            StagingCommand(self, self.current_spread, before, after, "Remove staging photo")
+        )
+        self.statusBar().showMessage("Staging photo removed", 2500)
+
+    def park_selected_staging_photo(self) -> None:
+        item = self.staging_list.currentItem()
+        if item is None:
+            self.statusBar().showMessage("Select a staging photo first", 3000)
+            return
+        self._park_photo_on_canvas(str(item.data(Qt.ItemDataRole.UserRole) or ""))
+
+    def _park_photo_on_canvas(self, photo_path: str, x: float | None = None, y: float | None = None) -> None:
+        photo_path = str(photo_path or "")
+        if not photo_path or not Path(photo_path).exists():
+            self.statusBar().showMessage("Staging photo is missing on disk", 4000)
+            return
+        width, height = 1200, 800
+        image = None
+        try:
+            image = open_photo(photo_path)
+            width, height = image.size
+        except Exception:
+            pass
+        finally:
+            if image is not None:
+                try:
+                    image.close()
+                except Exception:
+                    pass
+        scale = 2400.0 / max(1, width, height)
+        draw_w = max(240, int(width * scale))
+        draw_h = max(240, int(height * scale))
+        if x is None or y is None:
+            offset = (len(self._spread_staging()) % 8) * 160
+            left, top = 300 + offset, 300 + offset
+        else:
+            left, top = int(round(x - draw_w / 2.0)), int(round(y - draw_h / 2.0))
+        left = max(0, min(10800 - draw_w, left))
+        top = max(0, min(3600 - draw_h, top))
+        staging = self._spread_staging()
+        before = json.loads(json.dumps(staging))
+        staging.append(
+            {
+                "photo_path": photo_path,
+                "box": [left, top, draw_w, draw_h],
+                "z_order": len(staging),
+            }
+        )
+        self.undo_stack.push(
+            StagingCommand(
+                self, self.current_spread, before, staging, f"Park {Path(photo_path).name}"
+            )
+        )
+        self.statusBar().showMessage(
+            f"Parked {Path(photo_path).name} on the canvas (not linked to a slot)", 3000
+        )
+
     def _on_photo_filter_toggled(self, checked: bool) -> None:
         # "Hide Used" and "Remaining Only" express the same filter; keep one active.
         if checked:
@@ -1044,6 +1251,7 @@ class MainWindow(QMainWindow):
                 self.photo_list.addItem(list_item)
         finally:
             self.photo_list.setUpdatesEnabled(True)
+        self._refresh_staging_tray()
 
     def export_unplaced_photos(self) -> None:
         """Copy photos that are not placed on any sheet into an 'Unplaced' folder."""
@@ -1115,11 +1323,15 @@ class MainWindow(QMainWindow):
             self.canvas.set_template("")
             self.canvas.set_slots([])
         self._restore_canvas_placements()
+        self._restore_canvas_staging()
         self.selected_slot = -1
         self.canvas.select_slot(-1)
         self._last_slot_boxes = self.canvas.slot_boxes()
         self._sync_inspector()
         self._refresh_decoration_list()
+
+    def _restore_canvas_staging(self) -> None:
+        self.canvas.set_staging_items(self._spread_staging())
 
     def _restore_canvas_placements(self) -> None:
         spread = self._ensure_spread()
@@ -1211,6 +1423,8 @@ class MainWindow(QMainWindow):
             if asset:
                 label += f" - {Path(asset).name}"
             self.decoration_list.addItem(label)
+        if hasattr(self, "canvas"):
+            self.canvas.set_decorations(self._spread_decorations())
 
     def add_decoration(self) -> None:
         name = self.decoration_combo.currentText()
@@ -1222,6 +1436,12 @@ class MainWindow(QMainWindow):
         if box is None:
             self.statusBar().showMessage("Decoration box is too small to place", 3000)
             return
+        kind = str(getattr(decoration.decoration_type, "value", decoration.decoration_type)).lower()
+        if kind == "text" and box[:2] == [0, 0]:
+            # Builtin text has no position: center a readable box near the bottom.
+            centered = validate_decoration_box([4620, 3180, 1560, 260])
+            if centered is not None:
+                box = centered
         decoration.box = box
         decorations = [dict(d) for d in self._spread_decorations()]
         decoration.z_order = max([int(d.get("z_order", 0) or 0) for d in decorations] + [0]) + 1
@@ -2327,14 +2547,19 @@ class MainWindow(QMainWindow):
                 pool = psd_templates
         usable = [t for t in pool if t.get("is_12x36")] or pool
 
+        staging_mode = self.staging_only_check.isChecked()
+        # Staging mode fills only the planned sheets; overflow stays in the tray.
+        # Otherwise spread_count=0 creates exactly the sheets the photos need.
+        planned_sheets = plan_sheet_count(len(self.photos)) if staging_mode else 0
         try:
-            # spread_count=0: create exactly the sheets the photos need (no empty padding).
             spreads = build_album_spreads(
                 usable,
                 self.photos,
                 slot_detector_fn=_slot_detector,
-                spread_count=0,
+                spread_count=planned_sheets,
                 template_mode=template_mode,
+                fill_empty_slots=not staging_mode,
+                overflow_to_staging=staging_mode,
             )
         except Exception as exc:
             QMessageBox.critical(self, "Auto-Build Failed", str(exc))
@@ -2378,6 +2603,11 @@ class MainWindow(QMainWindow):
             message += f" - {short_sheets} sheet(s) had fewer slots than expected; extra sheets were added"
         if empty_sheets:
             message += f" - WARNING: {len(empty_sheets)} empty sheet(s): {empty_sheets[:10]}"
+        if self.staging_only_check.isChecked():
+            staging_ids = (spreads[-1].get("auto_build") or {}).get("staging_photo_ids") or []
+            message += (
+                f" - Staging / Unplaced Only: {len(staging_ids)} photo(s) kept in the staging tray"
+            )
         warnings = sorted(
             {
                 str((s.get("auto_build") or {}).get("unsupported_template_warning") or "")
@@ -2525,6 +2755,44 @@ class DecorationsCommand(QUndoCommand):
             spread.pop("decorations", None)
         if self._spread_index == self._window.current_spread:
             self._window._refresh_decoration_list()
+        self._window._update_title()
+
+    def redo(self) -> None:
+        self._set(self._after)
+
+    def undo(self) -> None:
+        self._set(self._before)
+
+
+class StagingCommand(QUndoCommand):
+    """Undoable change to one spread's unlinked staging photo list."""
+
+    def __init__(
+        self,
+        window: "MainWindow",
+        spread_index: int,
+        before: list[dict],
+        after: list[dict],
+        text: str,
+    ):
+        super().__init__(text)
+        self._window = window
+        self._spread_index = int(spread_index)
+        self._before = json.loads(json.dumps(before))
+        self._after = json.loads(json.dumps(after))
+
+    def _set(self, staging: list[dict]) -> None:
+        spreads = self._window.project.get("spreads") or []
+        if not 0 <= self._spread_index < len(spreads):
+            return
+        spread = spreads[self._spread_index]
+        if staging:
+            spread["staging"] = json.loads(json.dumps(staging))
+        else:
+            spread.pop("staging", None)
+        if self._spread_index == self._window.current_spread:
+            self._window._restore_canvas_staging()
+            self._window._refresh_staging_tray()
         self._window._update_title()
 
     def redo(self) -> None:

@@ -477,6 +477,8 @@ def build_album_spreads(
     target_slots: int = DEFAULT_TARGET_SLOTS,
     smart_crop: bool = True,
     template_mode: str = TEMPLATE_MODE_PSD_ONLY,
+    fill_empty_slots: bool = True,
+    overflow_to_staging: bool = False,
 ) -> list[Spread]:
     """Build spread dicts with batch-aware template selection.
 
@@ -493,6 +495,14 @@ def build_album_spreads(
     (never a photo from a later serial block), so a detected slot is never left
     empty while photos exist.
 
+    Set ``fill_empty_slots=False`` for Staging / Unplaced Only mode: no photo is
+    repeated into leftover slots, every photo is used at most once, and photos
+    that do not fit stay in the staging/unplaced pool (reported as
+    ``staging_photo_ids``) instead of being forced into a slot. With
+    ``overflow_to_staging=True`` and a positive ``spread_count``, the sheet
+    count is capped at that plan and the remaining photos are left unplaced
+    (they are never deleted, and can be parked on the canvas by the UI).
+
     Returns spreads compatible with project_io/exporter:
     {"template_path": str, "placements": [{"photo_id","photo_path","box",...}],
      "slots": [[x,y,w,h], ...],
@@ -502,7 +512,7 @@ def build_album_spreads(
                     "target_slots", "template_mode", "unsupported_template_warning",
                     "serial_start", "serial_end", "serial_block_photos",
                     "serial_order_preserved", "marker_slots", "marker_slot_indexes",
-                    "unplaced_count"}}
+                    "unplaced_count", "fill_empty_slots", "staging_photo_ids"}}
     The final spread additionally carries ``unplaced_photo_ids``.
     """
     normalized_templates = _normalize_templates(templates)
@@ -606,7 +616,11 @@ def build_album_spreads(
     # Phase A: consume the photo queue as strict serial blocks.  A sheet takes the
     # next contiguous block of photos; inside that block photos are matched to
     # slots for orientation, but no photo is skipped or moved to another sheet.
-    max_spreads = max(spread_count, 0) + len(normalized_photos) + len(normalized_templates) + 1
+    max_spreads = (
+        max(0, spread_count)
+        if overflow_to_staging and spread_count > 0
+        else max(spread_count, 0) + len(normalized_photos) + len(normalized_templates) + 1
+    )
     while queue and len(spreads) < max_spreads:
         window = queue[:target_slots]
         chosen = (
@@ -711,7 +725,9 @@ def build_album_spreads(
 
     # Phase B: fill leftover slots with evenly reused photos.  Reuse stays inside
     # the sheet's serial block, so a duplicate cannot break the album order.
-    if normalized_photos:
+    # Staging / Unplaced Only mode skips this phase entirely: a photo is never
+    # repeated into an empty slot, and the leftovers stay available in the tray.
+    if normalized_photos and fill_empty_slots:
         for spread, spread_used, (serial_start, serial_end) in zip(
             spreads, spread_used_sets, serial_ranges
         ):
@@ -790,6 +806,11 @@ def build_album_spreads(
             "marker_slots": len(marker_slots),
             "marker_slot_indexes": marker_slots[:12],
             "unplaced_count": len(unplaced_ids),
+            "fill_empty_slots": bool(fill_empty_slots),
+            "overflow_to_staging": bool(overflow_to_staging),
+            "staging_photo_ids": (
+                list(unplaced_ids) if (not fill_empty_slots or overflow_to_staging) else []
+            ),
         }
     if spreads:
         spreads[-1]["auto_build"]["unplaced_photo_ids"] = unplaced_ids

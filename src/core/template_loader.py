@@ -10,6 +10,29 @@ TARGET_RATIO = 3.0  # 36x12
 RATIO_TOLERANCE = 0.12
 DEFAULT_THUMB_MAX_SIZE = (540, 180)
 DEFAULT_PREVIEW_MAX_SIZE = (2700, 900)
+_DEFAULT_CACHE_DIRNAME = ".album12x36_cache"
+
+
+def default_cache_dir() -> Path:
+    preferred = Path.home() / _DEFAULT_CACHE_DIRNAME
+    for candidate in (preferred, Path("cache")):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            return candidate
+        except OSError:
+            continue
+    return preferred
+
+
+def _resolve_cache_dir(cache_dir: str | Path | None) -> Path:
+    if cache_dir is None:
+        return default_cache_dir()
+    path = Path(cache_dir)
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+    except OSError:
+        return default_cache_dir()
 
 
 def _is_12x36(width: int | None, height: int | None) -> bool:
@@ -88,6 +111,7 @@ def _render_thumbnail(path: Path):
 
 
 def _make_thumbnail(src: Path, cache_dir: Path, max_size: tuple[int, int]) -> str | None:
+    cache_dir = _resolve_cache_dir(cache_dir)
     thumb_path = cache_dir / _thumb_name(src)
     if thumb_path.exists():
         return str(thumb_path)
@@ -96,8 +120,9 @@ def _make_thumbnail(src: Path, cache_dir: Path, max_size: tuple[int, int]) -> st
     try:
         rgb = _to_rgb(image)
         rgb.thumbnail(max_size, _resample_lanczos())
-        cache_dir.mkdir(parents=True, exist_ok=True)
         rgb.save(thumb_path, "JPEG", quality=85)
+    except OSError:
+        return None
     finally:
         close = getattr(image, "close", None)
         if callable(close):
@@ -118,37 +143,35 @@ def render_template_image(path: str | Path):
 
 def template_preview(
     path: str | Path,
-    cache_dir: str | Path = "cache",
+    cache_dir: str | Path | None = None,
     max_size: tuple[int, int] = DEFAULT_PREVIEW_MAX_SIZE,
 ) -> str:
-    """Return a path to a displayable preview image of a template.
-
-    PNGs are returned unchanged. PSDs are composited, downscaled and cached as PNG
-    (alpha preserved) so the canvas can show the real PSD artwork instead of a blank
-    or generic layout. The cache key includes the file mtime/size, so edits refresh it.
-    """
     src = Path(path)
     if src.suffix.lower() != ".psd":
         return str(src)
 
-    cache = Path(cache_dir)
+    cache = _resolve_cache_dir(cache_dir)
     stat = src.stat()
     key = f"{src.resolve()}:{stat.st_mtime_ns}:{stat.st_size}:preview:{max_size[0]}x{max_size[1]}"
     preview_path = cache / (hashlib.sha1(key.encode("utf-8")).hexdigest() + ".png")
     if preview_path.exists():
         return str(preview_path)
 
-    image = render_template_image(src)
+    try:
+        image = render_template_image(src)
+    except Exception:
+        return str(src)
     try:
         rgba = image.convert("RGBA")
         rgba.thumbnail(max_size, _resample_lanczos())
-        cache.mkdir(parents=True, exist_ok=True)
         rgba.save(preview_path, "PNG")
+        return str(preview_path)
+    except OSError:
+        return str(src)
     finally:
         close = getattr(image, "close", None)
         if callable(close):
             close()
-    return str(preview_path)
 
 
 def _iter_template_files(root: Path, recursive: bool) -> list[Path]:
@@ -166,23 +189,15 @@ def _iter_template_files(root: Path, recursive: bool) -> list[Path]:
 
 def scan_templates(
     folder: str | Path,
-    cache_dir: str | Path = "cache",
+    cache_dir: str | Path | None = None,
     thumb_max_size: tuple[int, int] = DEFAULT_THUMB_MAX_SIZE,
     only_12x36: bool = True,
     recursive: bool = True,
 ) -> list[dict[str, Any]]:
-    """Scan a folder for PNG/PSD templates and return template info dicts.
-
-    Each dict contains: name, path, format, width, height, is_12x36, thumbnail, error.
-    Scans recursively (case-insensitive by suffix normalization) so PSD/PNG files in
-    nested folders are discovered. Thumbnails are cached as low-res JPEGs in cache_dir.
-    PSDs are loaded via psd_tools.PSDImage.open() and normalized to RGB for thumbnail caching.
-    """
     root = Path(folder)
-    cache = Path(cache_dir)
+    cache = _resolve_cache_dir(cache_dir)
     if not root.exists() or not root.is_dir():
         return []
-    cache.mkdir(parents=True, exist_ok=True)
 
     templates: list[dict[str, Any]] = []
     for path in _iter_template_files(root, recursive):

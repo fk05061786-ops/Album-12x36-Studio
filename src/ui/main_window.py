@@ -226,6 +226,12 @@ class MainWindow(QMainWindow):
         self.auto_build_btn.setObjectName("primaryButton")
         self.auto_build_btn.clicked.connect(self.auto_build_album)
         self.toolbar.addWidget(self.auto_build_btn)
+        self.pics_per_sheet_combo = QComboBox()
+        self.pics_per_sheet_combo.addItem("Pics/Sheet: Auto", 0)
+        for n in (4, 6, 8, 10, 12):
+            self.pics_per_sheet_combo.addItem(f"Pics/Sheet: {n}", n)
+        self.pics_per_sheet_combo.setToolTip("Target photos per 12x36 sheet for Auto-Build")
+        self.toolbar.addWidget(self.pics_per_sheet_combo)
         self.template_mode_combo = QComboBox()
         for mode in (TEMPLATE_MODE_PSD_ONLY, TEMPLATE_MODE_PREFER_PSD, TEMPLATE_MODE_ALL):
             self.template_mode_combo.addItem(TEMPLATE_MODE_LABELS[mode], mode)
@@ -2548,15 +2554,17 @@ class MainWindow(QMainWindow):
         usable = [t for t in pool if t.get("is_12x36")] or pool
 
         staging_mode = self.staging_only_check.isChecked()
+        target_slots = int(self.pics_per_sheet_combo.currentData() or 0)
         # Staging mode fills only the planned sheets; overflow stays in the tray.
         # Otherwise spread_count=0 creates exactly the sheets the photos need.
-        planned_sheets = plan_sheet_count(len(self.photos)) if staging_mode else 0
+        planned_sheets = plan_sheet_count(len(self.photos), target_slots=target_slots) if staging_mode else 0
         try:
             spreads = build_album_spreads(
                 usable,
                 self.photos,
                 slot_detector_fn=_slot_detector,
                 spread_count=planned_sheets,
+                target_slots=target_slots,
                 template_mode=template_mode,
                 fill_empty_slots=not staging_mode,
                 overflow_to_staging=staging_mode,
@@ -2594,10 +2602,12 @@ class MainWindow(QMainWindow):
         empty_sheets = [
             index for index, spread in enumerate(spreads, start=1) if not (spread.get("placements") or [])
         ]
-        planned = plan_sheet_count(len(self.photos))
+        target_slots = int(self.pics_per_sheet_combo.currentData() or 0)
+        planned = plan_sheet_count(len(self.photos), target_slots=target_slots)
+        per_sheet = target_slots or (spreads[0].get("auto_build", {}).get("target_slots") if spreads else 8)
         message = (
             f"Auto-built {len(spreads)} sheets for {len(self.photos)} photos "
-            f"({planned} planned at 8/sheet) - slots per sheet: {slot_counts}"
+            f"({planned} planned at {per_sheet}/sheet) - slots per sheet: {slot_counts}"
         )
         if short_sheets:
             message += f" - {short_sheets} sheet(s) had fewer slots than expected; extra sheets were added"

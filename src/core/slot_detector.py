@@ -61,17 +61,20 @@ def preset_grid(count: int, sheet_width: int = SHEET_WIDTH_PX, sheet_height: int
 
 
 def _detect_alpha_boxes(img) -> list[list[int]]:
-    """Find photo windows in a template image using its alpha transparency."""
+    """Find photo windows in a template image using alpha transparency.
+
+    Includes soft/feathered alpha: semi-transparent pixels are treated as part of
+    the photo window so feathered edges are not clipped to a hard inner box.
+    """
     if "A" not in img.getbands():
         return []
     alpha = img.getchannel("A")
-
-    # Transparent areas are candidate photo drop zones; opaque areas are frame art.
-    opaque = alpha.point(lambda v: 255 if v >= 8 else 0)
+    opaque = alpha.point(lambda v: 255 if v >= 250 else 0)
     if opaque.getbbox() is None:
         return []
 
-    transparent = alpha.point(lambda v: 255 if v <= 8 else 0)
+    # Consider transparent + semi-transparent as candidate window (feather-safe).
+    transparent = alpha.point(lambda v: 255 if v <= 245 else 0)
     bbox = transparent.getbbox()
     if bbox is None:
         return []
@@ -581,6 +584,158 @@ def _merge_overlapping_boxes(boxes: list[list[int]], threshold: float = 0.6) -> 
         kept.append(box)
     kept.sort(key=lambda box: (box[1], box[0], -(box[2] * box[3])))
     return kept
+
+
+def _slot_mask_cache_dir() -> Path:
+    preferred = Path.home() / ".album12x36_cache" / "slot_masks"
+    for candidate in (preferred, Path("cache") / "slot_masks"):
+        try:
+            candidate.mkdir(parents=True, exist_ok=True)
+            return candidate
+        except OSError:
+            continue
+    return preferred
+
+
+def _alpha_is_soft(alpha) -> bool:
+    # Soft/feathered alpha has meaningful semi-transparent coverage, not just hard 0/255.
+    hist = alpha.histogram()
+    total = sum(hist) or 1
+    semi = sum(hist[8:248])
+    return (semi / total) >= 0.01
+
+
+def _extract_psd_slot_masks(path: Path, boxes: list[list[int]], source_width: int, source_height: int,
+                            sheet_width: int, sheet_height: int) -> dict[int, dict[str, Any]]:
+    """Best-effort extraction of soft alpha/mask shapes for detected PSD slots."""
+    masks: dict[int, dict[str, Any]] = {}
+    try:
+        from psd_tools import PSDImage
+    except Exception:
+        return masks
+    try:
+        psd = PSDImage.open(str(path))
+    except Exception:
+        return masks
+    doc_w = int(getattr(psd, "width", 0) or source_width or 0)
+    doc_h = int(getattr(psd, "height", 0) or source_height or 0)
+    if doc_w <= 0 or doc_h <= 0 or not boxes:
+        return masks
+
+    def to_sheet(box):
+        sx = sheet_width / max(1, doc_w)
+        sy = sheet_height / max(1, doc_h)
+        return [int(round(box[0] * sx)), int(round(box[1] * sy)), max(1, int(round(box[2] * sx))), max(1, int(round(box[3] * sy)))]
+
+    candidates = []
+    try:
+        layers = list(psd.descendants())
+    except Exception:
+        layers = []
+    for layer in layers:
+        try:
+            kind = str(getattr(layer, "kind", "") or "").lower()
+            name = str(getattr(layer, "name", "") or "").lower()
+            bbox = getattr(layer, "bbox", None)
+            if not bbox:
+                continue
+            raw_box = [int(bbox[0]), int(bbox[1]), int(bbox[2] - bbox[0]), int(bbox[3] - bbox[1])]
+            if raw_box[2] < MIN_BOX_PX // 2 or raw_box[3] < MIN_BOX_PX // 2:
+                continue
+            hinted = any(h in name for h in PHOTO_LAYER_HINTS)
+            has_mask = False
+            try:
+                has_mask = bool(layer.has_mask())
+            except Exception:
+                has_mask = False
+            if not (hinted or has_mask or bool(getattr(layer, "clipping", False))):
+                continue
+            img = layer.topil()
+            if img is None:
+                continue
+            alpha = img.split()[-1] if "A" in img.getbands() else None
+            if alpha is None:
+                # Try explicit mask
+                try:
+                    m = layer.mask
+                    mask_img = getattr(m, "topil", lambda: None)() if m else None
+                    if mask_img is not None:
+                        alpha = mask_img.convert("L")
+                except Exception:
+                    alpha = None
+            if alpha is None:
+                continue
+            if not (_alpha_is_soft(alpha) or has_mask):
+                continue
+            candidates.append((raw_box, alpha.copy(), hinted or has_mask))
+        except Exception:
+            continue
+
+    cache_dir = _slot_mask_cache_dir()
+    sheet_boxes = [to_sheet(b) for b in boxes]
+    for idx, sbox in enumerate(sheet_boxes):
+        best = None
+        best_score = 0.0
+        for raw_box, alpha, strong in candidates:
+            sraw = to_sheet(raw_box)
+            inter_left = max(sraw[0], sbox[0])
+            inter_top = max(sraw[1], sbox[1])
+            inter_right = min(sraw[0] + sraw[2], sbox[0] + sbox[2])
+            inter_bottom = min(sraw[1] + sraw[3], sbox[1] + sbox[3])
+            if inter_right <= inter_left or inter_bottom <= inter_top:
+                continue
+            inter = (inter_right - inter_left) * (inter_bottom - inter_top)
+            area = max(1, sraw[2] * sraw[3])
+            score = inter / area + (0.2 if strong else 0.0)
+            if score > best_score:
+                best_score = score
+                best = (sraw, alpha)
+        if best is None or best_score < 0.45:
+            continue
+        sraw, alpha = best
+        try:
+            mask_img = alpha.convert("L")
+            # Resize mask to slot size; position is the slot box.
+            mask_img = mask_img.resize((max(1, sbox[2]), max(1, sbox[3])))
+            name = hashlib.sha1(f"{path.resolve()}:{idx}:{sbox}:{doc_w}x{doc_h}".encode()).hexdigest() + ".png"
+            out = cache_dir / name
+            if not out.exists():
+                mask_img.save(out, "PNG")
+            masks[idx] = {"mask_path": str(out), "mask_box": list(sbox), "feather": True}
+        except Exception:
+            continue
+    return masks
+
+
+def detect_slot_masks(
+    template_path: str | Path,
+    boxes: list[list[int]] | None = None,
+    sheet_width: int = SHEET_WIDTH_PX,
+    sheet_height: int = SHEET_HEIGHT_PX,
+) -> dict[int, dict[str, Any]]:
+    """Return slot-indexed soft mask metadata for a PSD template (best effort)."""
+    path = Path(template_path)
+    if not path.exists() or path.suffix.lower() != ".psd":
+        return {}
+    if boxes is None:
+        boxes = detect_slots(path, fallback=False, sheet_width=sheet_width, sheet_height=sheet_height)
+    if not boxes:
+        return {}
+    try:
+        stat = path.stat()
+        source_width, source_height, detected = _detect_psd_layout(
+            str(path.resolve()), stat.st_mtime_ns, stat.st_size
+        )
+        # Use detected source size; boxes are already in sheet coords.
+        if not source_width or not source_height:
+            source_width, source_height = sheet_width, sheet_height
+        # Extract masks against original doc boxes by reverse-scaling sheet boxes.
+        scale_x = source_width / max(1, sheet_width)
+        scale_y = source_height / max(1, sheet_height)
+        doc_boxes = [[int(round(b[0] * scale_x)), int(round(b[1] * scale_y)), max(1, int(round(b[2] * scale_x))), max(1, int(round(b[3] * scale_y)))] for b in boxes]
+        return _extract_psd_slot_masks(path, doc_boxes, source_width, source_height, sheet_width, sheet_height)
+    except Exception:
+        return {}
 
 
 def detect_slots(

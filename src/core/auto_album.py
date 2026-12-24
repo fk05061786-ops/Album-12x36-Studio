@@ -313,7 +313,7 @@ def _is_psd(template: dict[str, Any]) -> bool:
     return Path(template["path"]).suffix.lower() == ".psd"
 
 
-def _fit_score(profile: dict[str, Any], window_photos: list[dict[str, Any]]) -> float:
+def _fit_score(profile: dict[str, Any], window_photos: list[dict[str, Any]], target_slots: int | None = None) -> float:
     """Slot-count closeness plus the real orientation/aspect pairing cost.
 
     The pairing is solved as a one-to-one assignment, so a template with four
@@ -325,8 +325,37 @@ def _fit_score(profile: dict[str, Any], window_photos: list[dict[str, Any]]) -> 
         # Unknown layout: the 2x2 fallback frame grid still holds four photos, so
         # prefer it when the batch is close to four - but never over a real match.
         return float(abs(4 - len(window_photos))) + 1.0
+    target = len(window_photos)
+    if target_slots:
+        try:
+            target = max(1, int(target_slots))
+        except Exception:
+            target = len(window_photos)
     count_penalty = abs(profile["slot_count"] - len(window_photos))
-    return count_penalty + _assignment(_profile_boxes(profile), window_photos)
+    target_penalty = abs(profile["slot_count"] - target) * 0.25
+    orientation_penalty = 0.0
+    if window_photos:
+        want_p = sum(1 for p in window_photos if p.get("orientation") == "portrait")
+        want_l = sum(1 for p in window_photos if p.get("orientation") == "landscape")
+        orientation_penalty = abs(int(profile.get("portrait", 0)) - want_p) * 0.1
+        orientation_penalty += abs(int(profile.get("landscape", 0)) - want_l) * 0.1
+    return count_penalty + target_penalty + orientation_penalty + _assignment(_profile_boxes(profile), window_photos)
+
+
+def _normalize_target_slots(target_slots: int | None, photo_count: int = 0) -> int:
+    """Resolve Pics/Sheet target. Auto/invalid values pick a practical default."""
+    try:
+        slots = int(target_slots) if target_slots is not None else 0
+    except Exception:
+        slots = 0
+    if slots > 0:
+        return max(1, slots)
+    # Auto: keep small albums compact, large albums efficient.
+    if 0 < photo_count <= 16:
+        return 4
+    if 0 < photo_count <= 48:
+        return 6
+    return DEFAULT_TARGET_SLOTS
 
 
 def plan_sheet_count(photo_count: int, target_slots: int = DEFAULT_TARGET_SLOTS) -> int:
@@ -335,10 +364,7 @@ def plan_sheet_count(photo_count: int, target_slots: int = DEFAULT_TARGET_SLOTS)
         count = max(0, int(photo_count))
     except Exception:
         return 0
-    try:
-        slots = max(1, int(target_slots))
-    except Exception:
-        slots = DEFAULT_TARGET_SLOTS
+    slots = _normalize_target_slots(target_slots, count)
     return (count + slots - 1) // slots
 
 
@@ -381,6 +407,7 @@ def _select_template(
     use_counts: dict[str, int],
     template_mode: str = TEMPLATE_MODE_PSD_ONLY,
     recent_templates: list[str] | None = None,
+    target_slots: int | None = None,
 ) -> int:
     """Pick the template that best fits the next photo window (or -1 if none).
 
@@ -395,21 +422,42 @@ def _select_template(
         return -1
 
     if not window_photos:
-        return min(pool, key=lambda i: (use_counts.get(templates[i]["path"], 0), i))
+        def empty_score(index: int):
+            template = templates[index]
+            profile = profiles.get(template["path"]) or profile_template([])
+            t = max(1, int(target_slots or profile.get("slot_count") or 4))
+            return (abs(int(profile.get("slot_count") or 0) - t), use_counts.get(template["path"], 0), index)
+        return min(pool, key=empty_score)
 
-    def score(index: int) -> tuple[float, int]:
+    def mismatch(index: int) -> float:
         template = templates[index]
         profile = profiles.get(template["path"]) or profile_template([])
-        total = _fit_score(profile, window_photos)
-        reuse_penalty = REUSE_PENALTY_PSD if _is_psd(template) else REUSE_PENALTY_OTHER
-        if use_counts.get(template["path"], 0):
-            total += reuse_penalty
-        # Sliding-window diversity: one layout must not dominate consecutive sheets.
-        if recent_templates and template["path"] in recent_templates:
-            total += RECENT_TEMPLATE_PENALTY
-        return total, index
+        return _assignment(_profile_boxes(profile), window_photos)
 
-    return min(pool, key=score)
+    # Strict orientation matching: when any template can place this exact serial
+    # chunk with no portrait/landscape mismatch, prefer those. Keep rotation by
+    # allowing unused alternatives when every zero-mismatch option was already used.
+    zero = [i for i in pool if mismatch(i) == 0]
+    if zero:
+        unused_zero = [i for i in zero if not use_counts.get(templates[i]["path"], 0)]
+        unused_any = [i for i in pool if not use_counts.get(templates[i]["path"], 0)]
+        candidates = unused_zero or zero
+        if not unused_zero and unused_any:
+            candidates = list(dict.fromkeys(zero + unused_any))
+    else:
+        candidates = pool
+
+    def score(index: int):
+        template = templates[index]
+        profile = profiles.get(template["path"]) or profile_template([])
+        fit = _fit_score(profile, window_photos, target_slots=target_slots)
+        used = 1 if use_counts.get(template["path"], 0) else 0
+        recent = 1 if (recent_templates and template["path"] in recent_templates) else 0
+        # Prefer unused, then not-recent, then best fit; keeps rotation/diversity
+        # when multiple templates satisfy orientation/count requirements.
+        return (used, recent, fit, index)
+
+    return min(candidates, key=score)
 
 
 def _typical_slot_count(counts: list[int]) -> int:
@@ -518,10 +566,7 @@ def build_album_spreads(
     normalized_templates = _normalize_templates(templates)
     normalized_photos = _normalize_photos(photos)
     template_mode = _normalize_template_mode(template_mode)
-    try:
-        target_slots = max(1, int(target_slots))
-    except Exception:
-        target_slots = DEFAULT_TARGET_SLOTS
+    target_slots = _normalize_target_slots(target_slots, len(normalized_photos))
 
     if spread_count is None:
         spread_count = len(normalized_templates)
@@ -587,9 +632,12 @@ def build_album_spreads(
 
     detected_counts = [profile["slot_count"] for profile in profiles.values() if profile["slot_count"]]
     if expected_slots is not None:
-        expected = max(1, int(expected_slots))
+        try:
+            expected = max(1, int(expected_slots))
+        except Exception:
+            expected = target_slots
     else:
-        expected = _typical_slot_count(detected_counts)
+        expected = target_slots
 
     # Conservative fallback when detection fails entirely: a 2x2 frame grid keeps
     # JPG/PNG sheets populated instead of blank.
@@ -631,6 +679,7 @@ def build_album_spreads(
                 template_use_counts,
                 template_mode,
                 recent_templates,
+                target_slots,
             )
             if normalized_templates
             else -1
@@ -671,14 +720,24 @@ def build_album_spreads(
 
         placements: list[Placement] = []
         spread_used: set[int] = set()
+        slot_masks = {}
+        if template_path.lower().endswith('.psd'):
+            try:
+                from src.core.slot_detector import detect_slot_masks
+                slot_masks = detect_slot_masks(template_path, boxes) or {}
+            except Exception:
+                slot_masks = {}
         for slot_index, photo_offset in assignment:
             photo_index = block[photo_offset]
             photo = normalized_photos[photo_index]
             box = boxes[slot_index]
             zoom, pan_x, pan_y = _smart_crop_values(photo, box, smart_crop)
-            placements.append(
-                _make_placement(slot_index, box, photo, zoom=zoom, pan_x=pan_x, pan_y=pan_y)
-            )
+            placement = _make_placement(slot_index, box, photo, zoom=zoom, pan_x=pan_x, pan_y=pan_y)
+            mask_meta = slot_masks.get(slot_index)
+            if isinstance(mask_meta, dict) and mask_meta.get('mask_path'):
+                placement['mask_path'] = mask_meta['mask_path']
+                placement['mask_box'] = mask_meta.get('mask_box')
+            placements.append(placement)
             spread_used.add(photo_index)
             unique_placed.add(photo_index)
             photo_use_counts[photo_index] += 1
@@ -699,7 +758,7 @@ def build_album_spreads(
     while len(spreads) < spread_count:
         if normalized_templates:
             chosen = _select_template(
-                normalized_templates, profiles, [], template_use_counts, template_mode, recent_templates
+                normalized_templates, profiles, [], template_use_counts, template_mode, recent_templates, target_slots
             )
             if chosen < 0:
                 break

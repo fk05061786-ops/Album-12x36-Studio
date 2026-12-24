@@ -59,6 +59,36 @@ def _load_pil():
     return Image, ImageOps
 
 
+def _placement_mask(item: dict, slot_box, fitted_rect: tuple[int, int, int, int], Image):
+    """Optional soft/feather mask for a placement (slot index or explicit mask_path)."""
+    mask_path = item.get("mask_path") or item.get("slot_mask_path")
+    if not mask_path:
+        return None
+    try:
+        from pathlib import Path
+        p = Path(str(mask_path))
+        if not p.is_file():
+            return None
+        with Image.open(p) as m:
+            mask = m.convert("L")
+            # Slot box defines where mask applies; fitted_rect is the pasted photo rect.
+            x, y, w, h = [int(v) for v in slot_box[:4]]
+            x = max(0, x); y = max(0, y); w = max(1, w); h = max(1, h)
+            if mask.size != (w, h):
+                mask = mask.resize((w, h), Image.Resampling.LANCZOS)
+            px, py, pw, ph = fitted_rect
+            canvas_mask = Image.new("L", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), 0)
+            # Clip mask to the fitted photo area so only photo pixels show.
+            photo_mask = Image.new("L", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), 0)
+            photo_mask.paste(255, (px, py, px + pw, py + ph))
+            slot_mask = Image.new("L", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), 0)
+            slot_mask.paste(mask, (x, y))
+            from PIL import ImageChops
+            return ImageChops.multiply(slot_mask, photo_mask)
+    except Exception:
+        return None
+
+
 def _fit_placement(img, box, zoom: float, pan_x: float, pan_y: float, rotation: float, Image, ImageOps):
     x, y, w, h = (int(round(float(v))) for v in box)
     # Keep every placement strictly inside the 12x36 sheet.
@@ -384,7 +414,7 @@ def _render_spread(spread: dict, Image, ImageOps):
     template_path = spread.get("template_path", "") if isinstance(spread, dict) else ""
     placements = spread.get("placements", []) if isinstance(spread, dict) else []
     stored_slots = spread.get("slots") if isinstance(spread, dict) else None
-    canvas = Image.new("RGB", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), (255, 255, 255))
+    canvas = Image.new("RGBA", (SHEET_WIDTH_PX, SHEET_HEIGHT_PX), (255, 255, 255, 255))
     # Template artwork is the base layer; photos go between base and foreground.
     foreground = _apply_template(canvas, template_path or "", Image)
     marker_boxes: list[list[int]] = []
@@ -423,7 +453,16 @@ def _render_spread(spread: dict, Image, ImageOps):
             fitted = None
         if fitted is not None:
             photo, (px, py), _ = fitted
-            canvas.paste(photo, (px, py))
+            mask = _placement_mask(item, box, (px, py, photo.width, photo.height), Image)
+            if mask is not None:
+                # Mask is full-canvas sized; paste photo to a temp layer then alpha-composite.
+                layer = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+                photo_rgba = photo.convert("RGBA")
+                photo_rgba.putalpha(mask.crop((px, py, px + photo.width, py + photo.height)))
+                layer.paste(photo_rgba, (px, py))
+                canvas.alpha_composite(layer)
+            else:
+                canvas.paste(photo, (px, py))
         else:
             marker_boxes.append(box)
     if foreground is not None:
@@ -465,6 +504,8 @@ def render_12x36_sheet(
     canvas = _render_spread(
         {"template_path": template_path, "placements": photo_placements}, Image, ImageOps
     )
+    if getattr(canvas, "mode", "") != "RGB":
+        canvas = canvas.convert("RGB")
     return _save_raster(canvas, Path(output_path), "jpeg", quality)
 
 
@@ -555,6 +596,8 @@ def export_project_sheets(
         if progress_callback:
             progress_callback(index, total, str(out_path))
         canvas = _render_spread(spread, Image, ImageOps)
+        if getattr(canvas, "mode", "") != "RGB":
+            canvas = canvas.convert("RGB")
         _save_raster(canvas, out_path, export_format, quality)
         exported.append(out_path)
     export_unplaced_photos(project_data, output, all_photo_paths)

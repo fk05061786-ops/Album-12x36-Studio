@@ -222,7 +222,12 @@ def check_psd_compositor():
     # Flattened PSDs fall back to flat_base with a clear warning.
     with tempfile.TemporaryDirectory() as td:
         from PIL import Image
-        from psd_tools import PSDImage
+        try:
+            from psd_tools import PSDImage
+        except ImportError:
+            print("Skipping PSD compositor test due to missing psd-tools")
+            return
+
 
         flat_path = Path(td) / "flat.psd"
         PSDImage.frompil(Image.new("RGB", (600, 200), (10, 120, 200))).save(flat_path)
@@ -855,6 +860,142 @@ def check_template_rotation():
         templates[:1], photos, slot_detector_fn=lambda _p: slots, spread_count=0
     )
     assert len({s["template_path"] for s in single}) == 1, single
+
+
+def check_template_loader_cache_fallback():
+    from PIL import Image
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        img_path = root / "t.png"
+        Image.new("RGB", (1200, 400), (255, 255, 255)).save(img_path)
+
+        # Unwritable cache dir should not crash; scan still returns template metadata.
+        blocked = root / "blocked-cache"
+        blocked.write_text("not-a-dir", encoding="utf-8")  # forces cache mkdir/save fallback
+        templates = template_loader.scan_templates(root, cache_dir=blocked, recursive=False)
+        assert len(templates) == 1
+        assert templates[0]["path"].endswith("t.png")
+
+        # PSD preview falls back to source path when cache cannot be written.
+        psd = root / "x.psd"
+        psd.write_bytes(b"not-a-real-psd")
+        bad_cache = root / "nope"
+        bad_cache.mkdir()
+        bad_cache.chmod(0o500)
+        try:
+            # non-PSD path returns source unchanged; PSD path should also fail soft when unreadable
+            got = template_loader.template_preview(psd, cache_dir=bad_cache)
+            assert got == str(psd)
+        finally:
+            bad_cache.chmod(0o700)
+
+
+def check_feathered_mask_slot_compositing():
+    from PIL import Image, ImageChops, ImageFilter
+
+    with tempfile.TemporaryDirectory() as td:
+        root = Path(td)
+        photo = root / "p.jpg"
+        Image.new("RGB", (800, 600), (220, 40, 40)).save(photo, quality=95)
+
+        # Soft mask: white center with feathered edge.
+        mask = Image.new("L", (400, 300), 0)
+        for x in range(60, 340):
+            for y in range(40, 260):
+                mask.putpixel((x, y), 255)
+        mask = mask.filter(ImageFilter.GaussianBlur(radius=18))
+        mask_path = root / "mask.png"
+        mask.save(mask_path)
+
+        out = root / "out.jpg"
+        exporter.render_12x36_sheet(
+            "",
+            [
+                {
+                    "photo_path": str(photo),
+                    "box": [100, 100, 400, 300],
+                    "mask_path": str(mask_path),
+                }
+            ],
+            str(out),
+        )
+        with Image.open(out) as im:
+            px = im.convert("RGB")
+            # Center should be red-ish (photo visible).
+            center = px.getpixel((300, 250))
+            assert center[0] > 150 and center[1] < 120
+            # Outside slot remains white.
+            outside = px.getpixel((20, 20))
+            assert outside == (255, 255, 255)
+            # Edge area should be blended (not pure white, not pure red).
+            edge = px.getpixel((120, 250))
+            assert 80 < edge[0] < 245
+            assert edge != (255, 255, 255)
+
+
+def check_strict_orientation_and_serial_order():
+    templates = [
+        {"name": "L4", "path": "/tmp/L4.psd"},
+        {"name": "P4", "path": "/tmp/P4.psd"},
+    ]
+
+    def detector(path):
+        if path.endswith("P4.psd"):
+            return [[i * 1350, 0, 1350, 3600] for i in range(4)]  # portrait slots
+        return [[0, 0, 5400, 1800], [5400, 0, 5400, 1800], [0, 1800, 5400, 1800], [5400, 1800, 5400, 1800]]
+
+    photos = []
+    # 4 portraits then 4 landscapes in strict serial order
+    for i in range(4):
+        photos.append({"id": f"P{i+1}", "path": f"/tmp/P{i+1}.jpg", "width": 3000, "height": 4500})
+    for i in range(4):
+        photos.append({"id": f"L{i+1}", "path": f"/tmp/L{i+1}.jpg", "width": 6000, "height": 4000})
+
+    spreads = auto_album.build_album_spreads(
+        templates,
+        photos,
+        slot_detector_fn=detector,
+        spread_count=0,
+        template_mode=auto_album.TEMPLATE_MODE_PSD_ONLY,
+        fill_empty_slots=False,
+        target_slots=4,
+    )
+    assert len(spreads) == 2
+    # Serial order preserved across sheets
+    assert [p["photo_id"] for p in spreads[0]["placements"]] == ["P1", "P2", "P3", "P4"]
+    assert [p["photo_id"] for p in spreads[1]["placements"]] == ["L1", "L2", "L3", "L4"]
+    # Orientation-aware template selection
+    assert spreads[0]["template_path"].endswith("P4.psd")
+    assert spreads[1]["template_path"].endswith("L4.psd")
+    assert all(s["auto_build"]["orientation_mismatches"] == 0 for s in spreads)
+
+
+def check_target_photos_per_sheet_selection():
+    templates = [
+        {"name": "T4", "path": "/tmp/T4.psd"},
+        {"name": "T8", "path": "/tmp/T8.psd"},
+    ]
+
+    def detector(path):
+        if path.endswith("T8.psd"):
+            return [[(i % 4) * 2700, (i // 4) * 1800, 2700, 1800] for i in range(8)]
+        return [[0, 0, 5400, 1800], [5400, 0, 5400, 1800], [0, 1800, 5400, 1800], [5400, 1800, 5400, 1800]]
+
+    photos = [{"id": f"p{i}", "path": f"/tmp/p{i}.jpg", "width": 4000, "height": 3000} for i in range(8)]
+
+    spreads_4 = auto_album.build_album_spreads(
+        templates, photos, slot_detector_fn=detector, spread_count=0,
+        template_mode=auto_album.TEMPLATE_MODE_PSD_ONLY, target_slots=4, fill_empty_slots=False,
+    )
+    spreads_8 = auto_album.build_album_spreads(
+        templates, photos, slot_detector_fn=detector, spread_count=0,
+        template_mode=auto_album.TEMPLATE_MODE_PSD_ONLY, target_slots=8, fill_empty_slots=False,
+    )
+    assert len(spreads_4) == 2
+    assert all(s["template_path"].endswith("T4.psd") for s in spreads_4)
+    assert len(spreads_8) == 1
+    assert spreads_8[0]["template_path"].endswith("T8.psd")
 
 
 def check_unplaced_photos_copy():
@@ -1808,6 +1949,10 @@ if __name__ == "__main__":
     check("auto_album template modes", check_template_modes)
     check("auto_album staging mode", check_auto_album_staging_mode)
     check("unplaced photos copy", check_unplaced_photos_copy)
+    check("template loader cache fallback", check_template_loader_cache_fallback)
+    check("feathered mask slot compositing", check_feathered_mask_slot_compositing)
+    check("strict orientation and serial order", check_strict_orientation_and_serial_order)
+    check("target photos per sheet selection", check_target_photos_per_sheet_selection)
     check("layout_engine fallback slots", check_layout_engine_fallback_slots)
     check("layout_engine conflict analysis", check_layout_engine_conflict_analysis)
     check("layout_engine snapshot restore", check_layout_engine_snapshot_restore)
